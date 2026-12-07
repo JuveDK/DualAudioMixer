@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propón una mejora, compatibilidad de hardware o nueva función
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: ¿Qué problema resuelve esta idea?
+      placeholder: Describe la necesidad o flujo de uso.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Solución propuesta
+      placeholder: Describe cómo debería comportarse en la GUI o en dual_cli.
+    validations:
+      required: true
