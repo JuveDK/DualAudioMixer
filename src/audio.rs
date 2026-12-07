@@ -49,22 +49,28 @@ const STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
 const STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
 const STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 
+// SAFETY: Interfaz COM interna PolicyConfig; el caller garantiza punteros válidos en cada llamada.
 #[windows::core::interface("F8679F50-850A-41CF-9C72-430F290290C8")]
 pub unsafe trait IPolicyConfig: windows::core::IUnknown {
+    // SAFETY: Requiere pwstrdevid NUL-terminado y ppformat no nulo.
     unsafe fn GetMixFormat(&self, pwstrdevid: PCWSTR, ppformat: *mut *mut c_void) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid NUL-terminado y ppformat no nulo.
     unsafe fn GetDeviceFormat(
         &self,
         pwstrdevid: PCWSTR,
         bdefault: i32,
         ppformat: *mut *mut c_void,
     ) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid NUL-terminado válido.
     unsafe fn ResetDeviceFormat(&self, pwstrdevid: PCWSTR) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid y formatos WAVEFORMATEX válidos o nulos según contrato COM.
     unsafe fn SetDeviceFormat(
         &self,
         pwstrdevid: PCWSTR,
         pendpointformat: *const c_void,
         pmixformat: *const c_void,
     ) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid válido y punteros de salida válidos.
     unsafe fn GetProcessingPeriod(
         &self,
         pwstrdevid: PCWSTR,
@@ -72,22 +78,29 @@ pub unsafe trait IPolicyConfig: windows::core::IUnknown {
         pmftdefaultperiod: *mut i64,
         pmftminimumperiod: *mut i64,
     ) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid válido y pmftperiod legible.
     unsafe fn SetProcessingPeriod(&self, pwstrdevid: PCWSTR, pmftperiod: *const i64) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid y pmode válidos.
     unsafe fn GetShareMode(&self, pwstrdevid: PCWSTR, pmode: *mut i32) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid NUL-terminado válido.
     unsafe fn SetShareMode(&self, pwstrdevid: PCWSTR, mode: i32) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid, key y pv válidos.
     unsafe fn GetPropertyValue(
         &self,
         pwstrdevid: PCWSTR,
         key: *const GUID,
         pv: *mut *mut c_void,
     ) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid, key y pv válidos.
     unsafe fn SetPropertyValue(
         &self,
         pwstrdevid: PCWSTR,
         key: *const GUID,
         pv: *const c_void,
     ) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid NUL-terminado válido y role válido.
     unsafe fn SetDefaultEndpoint(&self, pwstrdevid: PCWSTR, role: ERole) -> HRESULT;
+    // SAFETY: Requiere pwstrdevid NUL-terminado válido.
     unsafe fn SetEndpointVisibility(&self, pwstrdevid: PCWSTR, bvisible: i32) -> HRESULT;
 }
 
@@ -233,20 +246,21 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for LoopbackActivationHandler
         &self,
         activateoperation: Option<&IActivateAudioInterfaceAsyncOperation>,
     ) -> Result<()> {
-        unsafe {
-            if let Some(op) = activateoperation {
-                let mut hr = HRESULT(0);
-                let mut unk: Option<IUnknown> = None;
-                if op.GetActivateResult(&mut hr, &mut unk).is_ok() && hr.is_ok() {
-                    if let Some(u) = unk {
-                        if let Ok(client) = u.cast::<IAudioClient>() {
-                            if let Ok(mut guard) = self.result_client.lock() {
-                                *guard = Some(client);
-                            }
-                        }
+        if let Some(op) = activateoperation {
+            let mut hr = HRESULT(0);
+            let mut unk: Option<IUnknown> = None;
+            // SAFETY: Windows entrega una instancia COM válida en activateoperation mientras dura el callback.
+            let ok = unsafe { op.GetActivateResult(&mut hr, &mut unk).is_ok() };
+            if ok && hr.is_ok() {
+                if let Some(client) = unk.and_then(|u| u.cast::<IAudioClient>().ok()) {
+                    if let Ok(mut guard) = self.result_client.lock() {
+                        *guard = Some(client);
                     }
                 }
             }
+        }
+        // SAFETY: `self.event` es un handle de evento válido mientras no se complete WaitForSingleObject.
+        unsafe {
             let _ = SetEvent(self.event);
         }
         Ok(())
@@ -498,7 +512,7 @@ fn sanitize_unit_float(v: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Lee un PWSTR devuelto por COM (p. ej. IMMDevice::GetId) y libera la memoria con CoTaskMemFree.
+// SAFETY: `pwstr` debe ser un puntero devuelto por CoTaskMemAlloc que aún no ha sido liberado.
 unsafe fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
     if pwstr.is_null() {
         return String::new();
@@ -648,60 +662,67 @@ impl AudioEngine {
             };
 
             for i in 0..count {
-                let Ok(dev) = collection.Item(i) else {
-                    continue;
-                };
-                let Ok(pw) = dev.GetId() else {
-                    continue;
-                };
-                let id = pwstr_to_string_and_free(pw);
-                let is_default = !default_id.is_empty() && id.eq_ignore_ascii_case(&default_id);
-
-                let mut friendly = String::new();
-                let mut desc = String::new();
-                let mut adapter = String::new();
-                let mut form_factor = 0u32;
-                let mut devnode_hint = String::new();
-
-                if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
-                    friendly = Self::read_prop_string(&store, &PKEY_Device_FriendlyName)
-                        .unwrap_or_default();
-                    desc =
-                        Self::read_prop_string(&store, &PKEY_Device_DeviceDesc).unwrap_or_default();
-                    adapter = Self::read_prop_string(&store, &PKEY_DeviceInterface_FriendlyName)
-                        .unwrap_or_default();
-                    form_factor = Self::read_prop_u32(&store, &PKEY_AudioEndpoint_FormFactor, 0);
-                    devnode_hint = Self::read_prop_string(&store, &PKEY_AUDIO_ENDPOINT_DEVNODE)
-                        .unwrap_or_default();
+                if let Ok(dev) = collection.Item(i) {
+                    if let Some(info) = Self::read_endpoint_info(&dev, i, &default_id) {
+                        result.push(info);
+                    }
                 }
-
-                if friendly.is_empty() {
-                    friendly = if !desc.is_empty() {
-                        desc.clone()
-                    } else {
-                        format!("Dispositivo {}", i + 1)
-                    };
-                }
-                let (parsed_short, parsed_adapter) = split_friendly_name(&friendly);
-                let short_name = if !desc.is_empty() { desc } else { parsed_short };
-                let adapter_name = if !adapter.is_empty() {
-                    adapter
-                } else {
-                    parsed_adapter
-                };
-
-                result.push(EndpointInfo {
-                    id,
-                    friendly_name: friendly,
-                    short_name,
-                    adapter_name,
-                    form_factor,
-                    devnode_hint,
-                    is_default,
-                });
             }
         }
         result
+    }
+
+    // SAFETY: `dev` debe ser un IMMDevice válido inicializado en el hilo COM actual.
+    unsafe fn read_endpoint_info(
+        dev: &IMMDevice,
+        index: u32,
+        default_id: &str,
+    ) -> Option<EndpointInfo> {
+        let pw = dev.GetId().ok()?;
+        let id = pwstr_to_string_and_free(pw);
+        let is_default = !default_id.is_empty() && id.eq_ignore_ascii_case(default_id);
+
+        let mut friendly = String::new();
+        let mut desc = String::new();
+        let mut adapter = String::new();
+        let mut form_factor = 0u32;
+        let mut devnode_hint = String::new();
+
+        if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
+            friendly =
+                Self::read_prop_string(&store, &PKEY_Device_FriendlyName).unwrap_or_default();
+            desc = Self::read_prop_string(&store, &PKEY_Device_DeviceDesc).unwrap_or_default();
+            adapter = Self::read_prop_string(&store, &PKEY_DeviceInterface_FriendlyName)
+                .unwrap_or_default();
+            form_factor = Self::read_prop_u32(&store, &PKEY_AudioEndpoint_FormFactor, 0);
+            devnode_hint =
+                Self::read_prop_string(&store, &PKEY_AUDIO_ENDPOINT_DEVNODE).unwrap_or_default();
+        }
+
+        if friendly.is_empty() {
+            friendly = if !desc.is_empty() {
+                desc.clone()
+            } else {
+                format!("Dispositivo {}", index + 1)
+            };
+        }
+        let (parsed_short, parsed_adapter) = split_friendly_name(&friendly);
+        let short_name = if !desc.is_empty() { desc } else { parsed_short };
+        let adapter_name = if !adapter.is_empty() {
+            adapter
+        } else {
+            parsed_adapter
+        };
+
+        Some(EndpointInfo {
+            id,
+            friendly_name: friendly,
+            short_name,
+            adapter_name,
+            form_factor,
+            devnode_hint,
+            is_default,
+        })
     }
 
     /// SAFETY: `store` debe ser una instancia válida de `IPropertyStore` abierta en lectura.
@@ -880,152 +901,170 @@ impl AudioEngine {
         Self::scan_property_store_for(&spk_m, &phn_m)
     }
 
+    // SAFETY: `hkey` debe ser una clave abierta de PropertyStore con KEY_READ; los buffers quedan contenidos en el scope.
+    unsafe fn read_prop_store_entry(
+        hkey: HKEY,
+        sub_slice: &[u16],
+        name_ptr: PCWSTR,
+        spk_matcher: &PropertyStoreMatcher,
+        phn_matcher: &PropertyStoreMatcher,
+        data_u16: &mut [u16; 512],
+        child_wide: &mut Vec<u16>,
+    ) -> Option<PropStoreEntry> {
+        let mut sub_hkey = HKEY::default();
+        if RegOpenKeyExW(hkey, name_ptr, 0, KEY_READ, &mut sub_hkey).is_err() {
+            return None;
+        }
+        let mut data_bytes = (data_u16.len() * 2) as u32;
+        let query_ok = RegQueryValueExW(
+            sub_hkey,
+            PCWSTR::null(),
+            None,
+            None,
+            Some(data_u16.as_mut_ptr() as *mut u8),
+            Some(&mut data_bytes),
+        )
+        .is_ok();
+        let _ = RegCloseKey(sub_hkey);
+        if !query_ok {
+            return None;
+        }
+
+        let u16_count = ((data_bytes as usize) / 2).min(data_u16.len());
+        let def_str = String::from_utf16_lossy(&data_u16[..u16_count]);
+        let clean = def_str.trim_matches('\0');
+        let pipe_pos = clean.find('|')?;
+        let dev_part = clean[..pipe_pos].to_lowercase();
+        let exe_part = &clean[pipe_pos + 1..];
+        let is_spk = spk_matcher.matches_dev_part(&dev_part);
+        let is_phn = !is_spk && phn_matcher.matches_dev_part(&dev_part);
+        if !is_spk && !is_phn {
+            return None;
+        }
+
+        let raw_exe = match exe_part.rfind('\\') {
+            Some(slash_pos) => &exe_part[slash_pos + 1..],
+            None => exe_part,
+        };
+        let exe_trimmed = raw_exe.split('%').next().unwrap_or(raw_exe).trim();
+        if exe_trimmed.is_empty() || exe_trimmed.starts_with('#') {
+            return None;
+        }
+
+        child_wide.clear();
+        child_wide.extend_from_slice(sub_slice);
+        child_wide.push(b'\\' as u16);
+        child_wide.extend(PROP_GUID_SUBKEY.encode_utf16());
+        child_wide.push(0);
+
+        let mut child_hkey = HKEY::default();
+        if RegOpenKeyExW(
+            hkey,
+            PCWSTR(child_wide.as_ptr()),
+            0,
+            KEY_READ,
+            &mut child_hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        let vol = Self::read_prop_store_dword_raw(child_hkey, w!("3"))
+            .map(|b| sanitize_unit_float(f32::from_le_bytes(b), 1.0))
+            .unwrap_or(1.0);
+        let muted = Self::read_prop_store_dword_raw(child_hkey, w!("5"))
+            .map(|b| u32::from_le_bytes(b) != 0)
+            .unwrap_or(false);
+        let _ = RegCloseKey(child_hkey);
+
+        Some(PropStoreEntry {
+            subkey: String::from_utf16_lossy(sub_slice),
+            exe_name: exe_trimmed.to_string(),
+            is_spk,
+            is_phn,
+            volume: vol,
+            muted,
+        })
+    }
+
+    // SAFETY: `child_hkey` debe ser una subclave válida abierta con KEY_READ.
+    unsafe fn read_prop_store_dword_raw(child_hkey: HKEY, value_name: PCWSTR) -> Option<[u8; 4]> {
+        let mut buf = [0u8; 128];
+        let mut len = buf.len() as u32;
+        if RegQueryValueExW(
+            child_hkey,
+            value_name,
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+        .is_ok()
+            && len >= 12
+        {
+            return buf[8..12].try_into().ok();
+        }
+        None
+    }
+
     pub fn scan_property_store_for(
         spk_matcher: &PropertyStoreMatcher,
         phn_matcher: &PropertyStoreMatcher,
     ) -> Vec<PropStoreEntry> {
         let mut entries = Vec::new();
+        // SAFETY: Enumeración de subclaves HKCU\...\PropertyStore con cierre garantizado del handle raíz.
         unsafe {
             let mut hkey = HKEY::default();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, PROP_STORE_PATH_W, 0, KEY_READ, &mut hkey).is_ok() {
-                let mut idx = 0u32;
-                let mut name_buf = [0u16; 256];
-                let mut data_u16 = [0u16; 512]; // alineación de 2 bytes garantizada (sin UB)
-                let mut child_wide: Vec<u16> = Vec::with_capacity(320);
-
-                loop {
-                    let mut name_len = name_buf.len() as u32;
-                    if RegEnumKeyExW(
-                        hkey,
-                        idx,
-                        PWSTR(name_buf.as_mut_ptr()),
-                        &mut name_len,
-                        None,
-                        PWSTR::null(),
-                        None,
-                        None,
-                    )
-                    .is_err()
-                    {
-                        break;
-                    }
-                    let sub_slice = &name_buf[..name_len as usize];
-                    let mut sub_hkey = HKEY::default();
-                    if RegOpenKeyExW(hkey, PCWSTR(name_buf.as_ptr()), 0, KEY_READ, &mut sub_hkey)
-                        .is_ok()
-                    {
-                        let mut data_bytes = (data_u16.len() * 2) as u32;
-                        if RegQueryValueExW(
-                            sub_hkey,
-                            PCWSTR::null(),
-                            None,
-                            None,
-                            Some(data_u16.as_mut_ptr() as *mut u8),
-                            Some(&mut data_bytes),
-                        )
-                        .is_ok()
-                        {
-                            let u16_count = ((data_bytes as usize) / 2).min(data_u16.len());
-                            let def_str = String::from_utf16_lossy(&data_u16[..u16_count]);
-                            let clean = def_str.trim_matches('\0');
-                            if let Some(pipe_pos) = clean.find('|') {
-                                let dev_part = clean[..pipe_pos].to_lowercase();
-                                let exe_part = &clean[pipe_pos + 1..];
-                                let is_spk = spk_matcher.matches_dev_part(&dev_part);
-                                let is_phn = !is_spk && phn_matcher.matches_dev_part(&dev_part);
-                                if is_spk || is_phn {
-                                    let raw_exe = match exe_part.rfind('\\') {
-                                        Some(slash_pos) => &exe_part[slash_pos + 1..],
-                                        None => exe_part,
-                                    };
-                                    let exe_trimmed =
-                                        raw_exe.split('%').next().unwrap_or(raw_exe).trim();
-                                    if !exe_trimmed.is_empty() && !exe_trimmed.starts_with('#') {
-                                        child_wide.clear();
-                                        child_wide.extend_from_slice(sub_slice);
-                                        child_wide.push(b'\\' as u16);
-                                        child_wide.extend(PROP_GUID_SUBKEY.encode_utf16());
-                                        child_wide.push(0);
-
-                                        let mut child_hkey = HKEY::default();
-                                        if RegOpenKeyExW(
-                                            hkey,
-                                            PCWSTR(child_wide.as_ptr()),
-                                            0,
-                                            KEY_READ,
-                                            &mut child_hkey,
-                                        )
-                                        .is_ok()
-                                        {
-                                            let mut vol = 1.0f32;
-                                            let mut muted = false;
-                                            let mut v_data = [0u8; 128];
-                                            let mut v_len = v_data.len() as u32;
-                                            if RegQueryValueExW(
-                                                child_hkey,
-                                                w!("3"),
-                                                None,
-                                                None,
-                                                Some(v_data.as_mut_ptr()),
-                                                Some(&mut v_len),
-                                            )
-                                            .is_ok()
-                                                && v_len >= 12
-                                            {
-                                                if let Ok(b) = v_data[8..12].try_into() {
-                                                    vol = sanitize_unit_float(
-                                                        f32::from_le_bytes(b),
-                                                        1.0,
-                                                    );
-                                                }
-                                            }
-                                            let mut m_data = [0u8; 128];
-                                            let mut m_len = m_data.len() as u32;
-                                            if RegQueryValueExW(
-                                                child_hkey,
-                                                w!("5"),
-                                                None,
-                                                None,
-                                                Some(m_data.as_mut_ptr()),
-                                                Some(&mut m_len),
-                                            )
-                                            .is_ok()
-                                                && m_len >= 12
-                                            {
-                                                if let Ok(b) = m_data[8..12].try_into() {
-                                                    muted = u32::from_le_bytes(b) != 0;
-                                                }
-                                            }
-                                            let _ = RegCloseKey(child_hkey);
-
-                                            entries.push(PropStoreEntry {
-                                                subkey: String::from_utf16_lossy(sub_slice),
-                                                exe_name: exe_trimmed.to_string(),
-                                                is_spk,
-                                                is_phn,
-                                                volume: vol,
-                                                muted,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let _ = RegCloseKey(sub_hkey);
-                    }
-                    idx += 1;
-                }
-                let _ = RegCloseKey(hkey);
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PROP_STORE_PATH_W, 0, KEY_READ, &mut hkey).is_err()
+            {
+                return entries;
             }
+            let mut idx = 0u32;
+            let mut name_buf = [0u16; 256];
+            let mut data_u16 = [0u16; 512];
+            let mut child_wide: Vec<u16> = Vec::with_capacity(320);
+
+            loop {
+                let mut name_len = name_buf.len() as u32;
+                if RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    PWSTR::null(),
+                    None,
+                    None,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                let sub_slice = &name_buf[..name_len as usize];
+                if let Some(entry) = Self::read_prop_store_entry(
+                    hkey,
+                    sub_slice,
+                    PCWSTR(name_buf.as_ptr()),
+                    spk_matcher,
+                    phn_matcher,
+                    &mut data_u16,
+                    &mut child_wide,
+                ) {
+                    entries.push(entry);
+                }
+                idx += 1;
+            }
+            let _ = RegCloseKey(hkey);
         }
         entries
     }
 
-    pub fn set_property_store_volume(subkey_name: &str, volume: f32) {
-        let volume = sanitize_unit_float(volume, 1.0);
+    fn write_property_store_dword(subkey_name: &str, value_name: PCWSTR, payload_bytes: [u8; 4]) {
+        let path = format!("{}\\{}\\{}", PROP_STORE_PATH, subkey_name, PROP_GUID_SUBKEY);
+        let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `path_wide` es UTF-16 NUL-terminado válido en HKCU y el handle se cierra antes de salir.
         unsafe {
-            let path = format!("{}\\{}\\{}", PROP_STORE_PATH, subkey_name, PROP_GUID_SUBKEY);
-            let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let mut hkey = HKEY::default();
             if RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -1040,7 +1079,7 @@ impl AudioEngine {
                 let mut data_len = data.len() as u32;
                 if RegQueryValueExW(
                     hkey,
-                    w!("3"),
+                    value_name,
                     None,
                     None,
                     Some(data.as_mut_ptr()),
@@ -1049,10 +1088,10 @@ impl AudioEngine {
                 .is_ok()
                     && data_len >= 12
                 {
-                    data[8..12].copy_from_slice(&volume.to_le_bytes());
+                    data[8..12].copy_from_slice(&payload_bytes);
                     let _ = RegSetValueExW(
                         hkey,
-                        w!("3"),
+                        value_name,
                         0,
                         REG_BINARY,
                         Some(&data[..data_len as usize]),
@@ -1063,45 +1102,36 @@ impl AudioEngine {
         }
     }
 
+    pub fn set_property_store_volume(subkey_name: &str, volume: f32) {
+        let volume = sanitize_unit_float(volume, 1.0);
+        Self::write_property_store_dword(subkey_name, w!("3"), volume.to_le_bytes());
+    }
+
     pub fn set_property_store_mute(subkey_name: &str, muted: bool) {
-        unsafe {
-            let path = format!("{}\\{}\\{}", PROP_STORE_PATH, subkey_name, PROP_GUID_SUBKEY);
-            let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut hkey = HKEY::default();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(path_wide.as_ptr()),
-                0,
-                KEY_SET_VALUE | KEY_QUERY_VALUE,
-                &mut hkey,
-            )
-            .is_ok()
-            {
-                let mut data = [0u8; 128];
-                let mut data_len = data.len() as u32;
-                if RegQueryValueExW(
-                    hkey,
-                    w!("5"),
-                    None,
-                    None,
-                    Some(data.as_mut_ptr()),
-                    Some(&mut data_len),
-                )
-                .is_ok()
-                    && data_len >= 12
-                {
-                    let val: u32 = if muted { 1 } else { 0 };
-                    data[8..12].copy_from_slice(&val.to_le_bytes());
-                    let _ = RegSetValueExW(
-                        hkey,
-                        w!("5"),
-                        0,
-                        REG_BINARY,
-                        Some(&data[..data_len as usize]),
-                    );
-                }
-                let _ = RegCloseKey(hkey);
-            }
+        let val: u32 = if muted { 1 } else { 0 };
+        Self::write_property_store_dword(subkey_name, w!("5"), val.to_le_bytes());
+    }
+
+    fn record_snapshot_process(
+        by_key: &mut HashMap<String, (u32, String)>,
+        by_pid: &mut HashMap<u32, String>,
+        pid: u32,
+        exe_wide: &[u16],
+    ) {
+        let null_pos = exe_wide
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(exe_wide.len());
+        if null_pos == 0 {
+            return;
+        }
+        let filename = String::from_utf16_lossy(&exe_wide[..null_pos]);
+        let key = normalize_app_key(&filename);
+        if let std::collections::hash_map::Entry::Vacant(e) = by_key.entry(key) {
+            by_pid.insert(pid, filename.clone());
+            e.insert((pid, filename));
+        } else {
+            by_pid.insert(pid, filename);
         }
     }
 
@@ -1109,6 +1139,7 @@ impl AudioEngine {
     fn snapshot_running_processes() -> (HashMap<String, (u32, String)>, HashMap<u32, String>) {
         let mut by_key = HashMap::new();
         let mut by_pid = HashMap::new();
+        // SAFETY: Snapshot ToolHelp de solo lectura con cierre garantizado del handle.
         unsafe {
             if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
                 let mut pe = PROCESSENTRY32W {
@@ -1117,17 +1148,12 @@ impl AudioEngine {
                 };
                 if Process32FirstW(snapshot, &mut pe).is_ok() {
                     loop {
-                        let null_pos = pe
-                            .szExeFile
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(pe.szExeFile.len());
-                        if null_pos > 0 {
-                            let filename = String::from_utf16_lossy(&pe.szExeFile[..null_pos]);
-                            let key = normalize_app_key(&filename);
-                            by_pid.insert(pe.th32ProcessID, filename.clone());
-                            by_key.entry(key).or_insert((pe.th32ProcessID, filename));
-                        }
+                        Self::record_snapshot_process(
+                            &mut by_key,
+                            &mut by_pid,
+                            pe.th32ProcessID,
+                            &pe.szExeFile,
+                        );
                         if Process32NextW(snapshot, &mut pe).is_err() {
                             break;
                         }
@@ -1139,198 +1165,312 @@ impl AudioEngine {
         (by_key, by_pid)
     }
 
-    pub fn get_app_sessions(&self) -> Vec<AppSession> {
-        let pair = self.device_pair();
-        let mut map: HashMap<String, AppSession> = HashMap::new();
-        let mut active_wasapi_seen: HashMap<String, bool> = HashMap::new();
-        let mut persisted_cache: HashMap<String, Option<(f32, bool, f32, bool)>> = HashMap::new();
-        let my_pid = std::process::id();
+    fn make_default_app_session(
+        key: String,
+        exe_name: String,
+        name: String,
+        pid: u32,
+        persisted: Option<(f32, bool, f32, bool)>,
+    ) -> AppSession {
+        let (saved_spk, saved_spk_m, saved_phn, saved_phn_m) =
+            persisted.unwrap_or((1.0, false, 1.0, false));
+        AppSession {
+            key,
+            exe_name,
+            name,
+            pid,
+            spk_pids: Vec::new(),
+            phn_pids: Vec::new(),
+            live_on_spk: false,
+            live_on_phn: false,
+            has_spk_session: false,
+            has_phn_session: false,
+            spk_volume: saved_spk,
+            spk_muted: saved_spk_m,
+            spk_subkeys: Vec::new(),
+            phn_volume: saved_phn,
+            phn_muted: saved_phn_m,
+            phn_subkeys: Vec::new(),
+        }
+    }
 
-        // Un único snapshot de ToolHelp reutilizado para todo el escaneo
-        let (running_procs, pid_to_name) = Self::snapshot_running_processes();
+    fn cached_persisted_state(
+        cache: &mut HashMap<String, Option<(f32, bool, f32, bool)>>,
+        app_key: &str,
+    ) -> Option<(f32, bool, f32, bool)> {
+        if let Some(&cached) = cache.get(app_key) {
+            return cached;
+        }
+        let loaded = Self::load_app_persisted_state(app_key);
+        cache.insert(app_key.to_string(), loaded);
+        loaded
+    }
 
-        // 1. Escanear sesiones activas de WASAPI
+    fn update_endpoint_session_state(
+        entry: &mut AppSession,
+        is_speaker: bool,
+        pid: u32,
+        is_active_stream: bool,
+        level: f32,
+        is_muted: bool,
+        saved: (f32, bool),
+    ) {
+        let (saved_vol, saved_muted) = saved;
+        let (pids, has_session, live_on, vol_field, mute_field) = if is_speaker {
+            (
+                &mut entry.spk_pids,
+                &mut entry.has_spk_session,
+                &mut entry.live_on_spk,
+                &mut entry.spk_volume,
+                &mut entry.spk_muted,
+            )
+        } else {
+            (
+                &mut entry.phn_pids,
+                &mut entry.has_phn_session,
+                &mut entry.live_on_phn,
+                &mut entry.phn_volume,
+                &mut entry.phn_muted,
+            )
+        };
+        let prev_live = *live_on;
+        *has_session = true;
+        if pid != 0 && !pids.contains(&pid) {
+            pids.push(pid);
+        }
+        if is_active_stream {
+            *live_on = true;
+        }
+        if is_active_stream || !prev_live {
+            let is_artificial_floor = !is_muted
+                && (level - DUAL_FLOOR_SPK).abs() <= 0.005
+                && (saved_muted || saved_vol < 0.02);
+            if !is_artificial_floor {
+                *vol_field = level;
+                *mute_field = is_muted;
+            }
+        }
+    }
+
+    // SAFETY: `session` debe ser un IAudioSessionControl válido obtenido dentro del hilo COM actual.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn process_wasapi_audio_session(
+        session: &IAudioSessionControl,
+        my_pid: u32,
+        is_speaker: bool,
+        is_phone: bool,
+        pid_to_name: &HashMap<u32, String>,
+        map: &mut HashMap<String, AppSession>,
+        active_wasapi_seen: &mut HashMap<String, bool>,
+        persisted_cache: &mut HashMap<String, Option<(f32, bool, f32, bool)>>,
+    ) {
+        let Ok(ctrl2) = session.cast::<IAudioSessionControl2>() else {
+            return;
+        };
+        let Ok(vol) = session.cast::<ISimpleAudioVolume>() else {
+            return;
+        };
+        let Ok(pid) = ctrl2.GetProcessId() else {
+            return;
+        };
+        if pid == my_pid {
+            return;
+        }
+        let (app_key, exe_name, display_name) = Self::get_process_info_with_map(pid, pid_to_name);
+        if Self::is_ignored_app(&app_key) {
+            return;
+        }
+        let is_active_stream = ctrl2
+            .GetState()
+            .map(|st| st == AudioSessionStateActive)
+            .unwrap_or(false);
+        let level = sanitize_unit_float(vol.GetMasterVolume().unwrap_or(1.0), 1.0);
+        let is_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+
+        let persisted = Self::cached_persisted_state(persisted_cache, &app_key);
+        let (saved_spk, saved_spk_m, saved_phn, saved_phn_m) =
+            persisted.unwrap_or((1.0, false, 1.0, false));
+        let prev_active = active_wasapi_seen.get(&app_key).copied().unwrap_or(false);
+
+        let entry = map.entry(app_key.clone()).or_insert_with(|| {
+            Self::make_default_app_session(app_key.clone(), exe_name, display_name, pid, persisted)
+        });
+        if is_active_stream && !prev_active {
+            entry.pid = pid;
+            active_wasapi_seen.insert(app_key, true);
+        }
+
+        if is_speaker || is_phone {
+            let saved = if is_speaker {
+                (saved_spk, saved_spk_m)
+            } else {
+                (saved_phn, saved_phn_m)
+            };
+            Self::update_endpoint_session_state(
+                entry,
+                is_speaker,
+                pid,
+                is_active_stream,
+                level,
+                is_muted,
+                saved,
+            );
+        }
+    }
+
+    fn collect_wasapi_sessions(
+        pair: &DevicePair,
+        my_pid: u32,
+        pid_to_name: &HashMap<u32, String>,
+        map: &mut HashMap<String, AppSession>,
+        active_wasapi_seen: &mut HashMap<String, bool>,
+        persisted_cache: &mut HashMap<String, Option<(f32, bool, f32, bool)>>,
+    ) {
+        // SAFETY: Enumeración COM de sesiones de audio activas en los dos endpoints configurados.
         unsafe {
-            if let Ok(enumerator) =
+            let Ok(enumerator) =
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            {
-                if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-                {
-                    if let Ok(count) = collection.GetCount() {
-                        for i in 0..count {
-                            if let Ok(dev) = collection.Item(i) {
-                                let dev_id = match dev.GetId() {
-                                    Ok(pw) => pwstr_to_string_and_free(pw),
-                                    Err(_) => continue,
-                                };
-                                let is_speaker = !pair.speaker_id.is_empty()
-                                    && dev_id.eq_ignore_ascii_case(&pair.speaker_id);
-                                let is_phone = !is_speaker
-                                    && !pair.phone_id.is_empty()
-                                    && dev_id.eq_ignore_ascii_case(&pair.phone_id);
-                                if !is_speaker && !is_phone {
-                                    continue;
-                                }
+            else {
+                return;
+            };
+            let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+                return;
+            };
+            let Ok(count) = collection.GetCount() else {
+                return;
+            };
 
-                                if let Ok(mgr) =
-                                    dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
-                                {
-                                    if let Ok(session_enum) = mgr.GetSessionEnumerator() {
-                                        if let Ok(sc) = session_enum.GetCount() {
-                                            for s in 0..sc {
-                                                if let Ok(session) = session_enum.GetSession(s) {
-                                                    if let (Ok(ctrl2), Ok(vol)) = (
-                                                        session.cast::<IAudioSessionControl2>(),
-                                                        session.cast::<ISimpleAudioVolume>(),
-                                                    ) {
-                                                        if let Ok(pid) = ctrl2.GetProcessId() {
-                                                            if pid == my_pid {
-                                                                continue;
-                                                            }
-                                                            let (app_key, exe_name, display_name) =
-                                                                Self::get_process_info_with_map(
-                                                                    pid,
-                                                                    &pid_to_name,
-                                                                );
-                                                            if Self::is_ignored_app(&app_key) {
-                                                                continue;
-                                                            }
-                                                            let is_active_stream = ctrl2
-                                                                .GetState()
-                                                                .map(|st| {
-                                                                    st == AudioSessionStateActive
-                                                                })
-                                                                .unwrap_or(false);
-                                                            let level = sanitize_unit_float(
-                                                                vol.GetMasterVolume()
-                                                                    .unwrap_or(1.0),
-                                                                1.0,
-                                                            );
-                                                            let is_muted = vol
-                                                                .GetMute()
-                                                                .map(|b| b.as_bool())
-                                                                .unwrap_or(false);
+            for i in 0..count {
+                let Ok(dev) = collection.Item(i) else {
+                    continue;
+                };
+                let Ok(pw) = dev.GetId() else {
+                    continue;
+                };
+                let dev_id = pwstr_to_string_and_free(pw);
+                let is_speaker =
+                    !pair.speaker_id.is_empty() && dev_id.eq_ignore_ascii_case(&pair.speaker_id);
+                let is_phone = !is_speaker
+                    && !pair.phone_id.is_empty()
+                    && dev_id.eq_ignore_ascii_case(&pair.phone_id);
+                if !is_speaker && !is_phone {
+                    continue;
+                }
+                let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                    continue;
+                };
+                let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+                    continue;
+                };
+                let Ok(sc) = session_enum.GetCount() else {
+                    continue;
+                };
+                for s in 0..sc {
+                    if let Ok(session) = session_enum.GetSession(s) {
+                        Self::process_wasapi_audio_session(
+                            &session,
+                            my_pid,
+                            is_speaker,
+                            is_phone,
+                            pid_to_name,
+                            map,
+                            active_wasapi_seen,
+                            persisted_cache,
+                        );
+                    }
+                }
+            }
+        }
+    }
 
-                                                            let persisted = *persisted_cache
-                                                                .entry(app_key.clone())
-                                                                .or_insert_with(|| {
-                                                                    Self::load_app_persisted_state(
-                                                                        &app_key,
-                                                                    )
-                                                                });
-                                                            let (
-                                                                saved_spk,
-                                                                saved_spk_m,
-                                                                saved_phn,
-                                                                saved_phn_m,
-                                                            ) = persisted.unwrap_or((
-                                                                1.0, false, 1.0, false,
-                                                            ));
+    fn merge_property_store_entry(
+        pe: PropStoreEntry,
+        known_apps: &[&str],
+        my_pid: u32,
+        running_procs: &HashMap<String, (u32, String)>,
+        map: &mut HashMap<String, AppSession>,
+        persisted_cache: &mut HashMap<String, Option<(f32, bool, f32, bool)>>,
+    ) {
+        let key = normalize_app_key(&pe.exe_name);
+        if Self::is_ignored_app(&key) {
+            return;
+        }
+        let persisted = Self::cached_persisted_state(persisted_cache, &key);
 
-                                                            let prev_active = *active_wasapi_seen
-                                                                .get(&app_key)
-                                                                .unwrap_or(&false);
-
-                                                            let entry = map
-                                                                .entry(app_key.clone())
-                                                                .or_insert_with(|| AppSession {
-                                                                    key: app_key.clone(),
-                                                                    exe_name,
-                                                                    name: display_name,
-                                                                    pid,
-                                                                    spk_pids: Vec::new(),
-                                                                    phn_pids: Vec::new(),
-                                                                    live_on_spk: false,
-                                                                    live_on_phn: false,
-                                                                    has_spk_session: false,
-                                                                    has_phn_session: false,
-                                                                    spk_volume: saved_spk,
-                                                                    spk_muted: saved_spk_m,
-                                                                    spk_subkeys: Vec::new(),
-                                                                    phn_volume: saved_phn,
-                                                                    phn_muted: saved_phn_m,
-                                                                    phn_subkeys: Vec::new(),
-                                                                });
-
-                                                            if is_active_stream && !prev_active {
-                                                                entry.pid = pid;
-                                                                active_wasapi_seen
-                                                                    .insert(app_key, true);
-                                                            }
-
-                                                            // Windows WASAPI siempre manda como fuente de verdad
-                                                            // en el endpoint donde la app tiene sesión real.
-                                                            if is_speaker {
-                                                                let prev_live = entry.live_on_spk;
-                                                                entry.has_spk_session = true;
-                                                                if pid != 0
-                                                                    && !entry
-                                                                        .spk_pids
-                                                                        .contains(&pid)
-                                                                {
-                                                                    entry.spk_pids.push(pid);
-                                                                }
-                                                                if is_active_stream {
-                                                                    entry.live_on_spk = true;
-                                                                }
-                                                                if is_active_stream || !prev_live {
-                                                                    let is_artificial_floor =
-                                                                        !is_muted
-                                                                            && (level
-                                                                                - DUAL_FLOOR_SPK)
-                                                                                .abs()
-                                                                                <= 0.005
-                                                                            && (saved_spk_m
-                                                                                || saved_spk
-                                                                                    < 0.02);
-                                                                    if !is_artificial_floor {
-                                                                        entry.spk_volume = level;
-                                                                        entry.spk_muted = is_muted;
-                                                                    }
-                                                                }
-                                                            } else if is_phone {
-                                                                let prev_live = entry.live_on_phn;
-                                                                entry.has_phn_session = true;
-                                                                if pid != 0
-                                                                    && !entry
-                                                                        .phn_pids
-                                                                        .contains(&pid)
-                                                                {
-                                                                    entry.phn_pids.push(pid);
-                                                                }
-                                                                if is_active_stream {
-                                                                    entry.live_on_phn = true;
-                                                                }
-                                                                if is_active_stream || !prev_live {
-                                                                    let is_artificial_floor =
-                                                                        !is_muted
-                                                                            && (level
-                                                                                - DUAL_FLOOR_SPK)
-                                                                                .abs()
-                                                                                <= 0.005
-                                                                            && (saved_phn_m
-                                                                                || saved_phn
-                                                                                    < 0.02);
-                                                                    if !is_artificial_floor {
-                                                                        entry.phn_volume = level;
-                                                                        entry.phn_muted = is_muted;
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+        if !map.contains_key(&key) {
+            let is_known = known_apps.contains(&key.as_str());
+            if is_known || persisted.is_some() {
+                if let Some(&(pid, ref full_exe)) = running_procs.get(&key) {
+                    if pid != my_pid {
+                        let clean_key = normalize_app_key(full_exe);
+                        let display_name = Self::format_app_name(&clean_key);
+                        map.insert(
+                            key.clone(),
+                            Self::make_default_app_session(
+                                key.clone(),
+                                full_exe.clone(),
+                                display_name,
+                                pid,
+                                persisted,
+                            ),
+                        );
                     }
                 }
             }
         }
 
+        if let Some(session) = map.get_mut(&key) {
+            if pe.is_spk {
+                if !session.spk_subkeys.contains(&pe.subkey) {
+                    session.spk_subkeys.push(pe.subkey);
+                }
+                if persisted.is_none() {
+                    session.spk_volume = pe.volume;
+                    session.spk_muted = pe.muted;
+                }
+            } else if pe.is_phn {
+                if !session.phn_subkeys.contains(&pe.subkey) {
+                    session.phn_subkeys.push(pe.subkey);
+                }
+                if persisted.is_none() {
+                    session.phn_volume = pe.volume;
+                    session.phn_muted = pe.muted;
+                }
+            }
+        }
+    }
+
+    fn merge_known_audio_app(
+        app: &str,
+        my_pid: u32,
+        running_procs: &HashMap<String, (u32, String)>,
+        map: &mut HashMap<String, AppSession>,
+        persisted_cache: &mut HashMap<String, Option<(f32, bool, f32, bool)>>,
+    ) {
+        if map.contains_key(app) {
+            return;
+        }
+        let Some(&(pid, ref full_exe)) = running_procs.get(app) else {
+            return;
+        };
+        if pid == my_pid {
+            return;
+        }
+        let persisted = Self::cached_persisted_state(persisted_cache, app);
+        let display_name = Self::format_app_name(app);
+        map.insert(
+            app.to_string(),
+            Self::make_default_app_session(
+                app.to_string(),
+                full_exe.clone(),
+                display_name,
+                pid,
+                persisted,
+            ),
+        );
+    }
+
+    pub fn get_app_sessions(&self) -> Vec<AppSession> {
         const KNOWN_AUDIO_APPS: &[&str] = &[
             "opera",
             "opera_gx",
@@ -1350,115 +1490,57 @@ impl AudioEngine {
             "itunes",
         ];
 
-        // 2a. Enriquecer/agregar apps desde Windows PolicyConfig PropertyStore
-        let prop_entries = self.scan_property_store();
-        for pe in prop_entries {
-            let key = normalize_app_key(&pe.exe_name);
-            if Self::is_ignored_app(&key) {
-                continue;
-            }
-            let persisted = *persisted_cache
-                .entry(key.clone())
-                .or_insert_with(|| Self::load_app_persisted_state(&key));
+        let pair = self.device_pair();
+        let mut map: HashMap<String, AppSession> = HashMap::new();
+        let mut active_wasapi_seen: HashMap<String, bool> = HashMap::new();
+        let mut persisted_cache: HashMap<String, Option<(f32, bool, f32, bool)>> = HashMap::new();
+        let my_pid = std::process::id();
+        let (running_procs, pid_to_name) = Self::snapshot_running_processes();
 
-            if !map.contains_key(&key) {
-                let is_known = KNOWN_AUDIO_APPS.contains(&key.as_str());
-                if is_known || persisted.is_some() {
-                    if let Some(&(pid, ref full_exe)) = running_procs.get(&key) {
-                        if pid != my_pid {
-                            let clean_key = normalize_app_key(full_exe);
-                            let display_name = Self::format_app_name(&clean_key);
-                            let (saved_spk, saved_spk_m, saved_phn, saved_phn_m) =
-                                persisted.unwrap_or((1.0, false, 1.0, false));
+        Self::collect_wasapi_sessions(
+            &pair,
+            my_pid,
+            &pid_to_name,
+            &mut map,
+            &mut active_wasapi_seen,
+            &mut persisted_cache,
+        );
 
-                            map.insert(
-                                key.clone(),
-                                AppSession {
-                                    key: key.clone(),
-                                    exe_name: full_exe.clone(),
-                                    name: display_name,
-                                    pid,
-                                    spk_pids: Vec::new(),
-                                    phn_pids: Vec::new(),
-                                    live_on_spk: false,
-                                    live_on_phn: false,
-                                    has_spk_session: false,
-                                    has_phn_session: false,
-                                    spk_volume: saved_spk,
-                                    spk_muted: saved_spk_m,
-                                    spk_subkeys: Vec::new(),
-                                    phn_volume: saved_phn,
-                                    phn_muted: saved_phn_m,
-                                    phn_subkeys: Vec::new(),
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-
-            if let Some(session) = map.get_mut(&key) {
-                if pe.is_spk {
-                    if !session.spk_subkeys.contains(&pe.subkey) {
-                        session.spk_subkeys.push(pe.subkey);
-                    }
-                    if persisted.is_none() {
-                        session.spk_volume = pe.volume;
-                        session.spk_muted = pe.muted;
-                    }
-                } else if pe.is_phn {
-                    if !session.phn_subkeys.contains(&pe.subkey) {
-                        session.phn_subkeys.push(pe.subkey);
-                    }
-                    if persisted.is_none() {
-                        session.phn_volume = pe.volume;
-                        session.phn_muted = pe.muted;
-                    }
-                }
-            }
+        for pe in self.scan_property_store() {
+            Self::merge_property_store_entry(
+                pe,
+                KNOWN_AUDIO_APPS,
+                my_pid,
+                &running_procs,
+                &mut map,
+                &mut persisted_cache,
+            );
         }
 
-        // 2b. Apps multimedia conocidas abiertas en el SO
         for &app in KNOWN_AUDIO_APPS {
-            if !map.contains_key(app) {
-                if let Some(&(pid, ref full_exe)) = running_procs.get(app) {
-                    if pid != my_pid {
-                        let display_name = Self::format_app_name(app);
-                        let (saved_spk, saved_spk_m, saved_phn, saved_phn_m) = persisted_cache
-                            .get(app)
-                            .copied()
-                            .unwrap_or_else(|| Self::load_app_persisted_state(app))
-                            .unwrap_or((1.0, false, 1.0, false));
-
-                        map.insert(
-                            app.to_string(),
-                            AppSession {
-                                key: app.to_string(),
-                                exe_name: full_exe.clone(),
-                                name: display_name,
-                                pid,
-                                spk_pids: Vec::new(),
-                                phn_pids: Vec::new(),
-                                live_on_spk: false,
-                                live_on_phn: false,
-                                has_spk_session: false,
-                                has_phn_session: false,
-                                spk_volume: saved_spk,
-                                spk_muted: saved_spk_m,
-                                spk_subkeys: Vec::new(),
-                                phn_volume: saved_phn,
-                                phn_muted: saved_phn_m,
-                                phn_subkeys: Vec::new(),
-                            },
-                        );
-                    }
-                }
-            }
+            Self::merge_known_audio_app(
+                app,
+                my_pid,
+                &running_procs,
+                &mut map,
+                &mut persisted_cache,
+            );
         }
 
         let mut list: Vec<AppSession> = map.into_values().collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
         list
+    }
+
+    #[inline]
+    fn mirror_needs_floor(
+        is_dual_mode: bool,
+        src_live: bool,
+        dst_live: bool,
+        dst_muted: bool,
+        dst_vol: f32,
+    ) -> bool {
+        is_dual_mode && src_live && !dst_live && !dst_muted && dst_vol > 0.015
     }
 
     /// Aplica volumen vivo en WASAPI sin escribir en Registro (ideal durante WM_MOUSEMOVE).
@@ -1473,47 +1555,46 @@ impl AudioEngine {
         let pair = self.device_pair();
         let level = sanitize_unit_float(level, 1.0);
         if is_spk {
-            let needs_spk_to_phn = is_dual_mode
-                && session.live_on_spk
-                && !session.live_on_phn
-                && !session.phn_muted
-                && session.phn_volume > 0.015;
-            if needs_spk_to_phn && (session.spk_muted || level < 0.02) {
-                self.set_live_session_volume_and_mute(
-                    &session.key,
-                    &pair.speaker_id,
-                    Some(DUAL_FLOOR_SPK),
-                    Some(false),
-                );
+            let needs_floor = Self::mirror_needs_floor(
+                is_dual_mode,
+                session.live_on_spk,
+                session.live_on_phn,
+                session.phn_muted,
+                session.phn_volume,
+            );
+            let (vol_opt, mute_opt) = if needs_floor && (session.spk_muted || level < 0.02) {
+                (Some(DUAL_FLOOR_SPK), Some(false))
             } else {
-                self.set_live_session_volume_and_mute(
-                    &session.key,
-                    &pair.speaker_id,
-                    Some(level),
-                    None,
-                );
-            }
-        } else if !pair.phone_id.is_empty() {
-            let needs_phn_to_spk = is_dual_mode
-                && session.live_on_phn
-                && !session.live_on_spk
-                && !session.spk_muted
-                && session.spk_volume > 0.015;
-            if needs_phn_to_spk && (session.phn_muted || level < 0.02) {
-                self.set_live_session_volume_and_mute(
-                    &session.key,
-                    &pair.phone_id,
-                    Some(DUAL_FLOOR_SPK),
-                    Some(false),
-                );
-            } else if !is_dual_mode || session.has_phn_session {
-                self.set_live_session_volume_and_mute(
-                    &session.key,
-                    &pair.phone_id,
-                    Some(level),
-                    None,
-                );
-            }
+                (Some(level), None)
+            };
+            self.set_live_session_volume_and_mute(
+                &session.key,
+                &pair.speaker_id,
+                vol_opt,
+                mute_opt,
+            );
+            return;
+        }
+
+        if pair.phone_id.is_empty() {
+            return;
+        }
+        let needs_floor = Self::mirror_needs_floor(
+            is_dual_mode,
+            session.live_on_phn,
+            session.live_on_spk,
+            session.spk_muted,
+            session.spk_volume,
+        );
+        if needs_floor && (session.phn_muted || level < 0.02) {
+            self.set_live_session_volume_and_mute(
+                &session.key,
+                &pair.phone_id,
+                Some(DUAL_FLOOR_SPK),
+                Some(false),
+            );
+        } else if !is_dual_mode || session.has_phn_session {
+            self.set_live_session_volume_and_mute(&session.key, &pair.phone_id, Some(level), None);
         }
     }
 
@@ -1540,6 +1621,51 @@ impl AudioEngine {
         );
     }
 
+    fn apply_live_mute_for_phone(
+        &self,
+        session: &AppSession,
+        pair: &DevicePair,
+        muted: bool,
+        is_dual_mode: bool,
+    ) {
+        if !pair.phone_id.is_empty() {
+            let needs_floor = Self::mirror_needs_floor(
+                is_dual_mode,
+                session.live_on_phn,
+                session.live_on_spk,
+                session.spk_muted,
+                session.spk_volume,
+            );
+            if needs_floor && (muted || session.phn_volume < 0.02) {
+                self.set_live_session_volume_and_mute(
+                    &session.key,
+                    &pair.phone_id,
+                    Some(DUAL_FLOOR_SPK),
+                    Some(false),
+                );
+            } else if !is_dual_mode || session.has_phn_session {
+                self.set_live_session_volume_and_mute(
+                    &session.key,
+                    &pair.phone_id,
+                    Some(session.phn_volume),
+                    Some(muted),
+                );
+            }
+        }
+        if is_dual_mode
+            && muted
+            && session.live_on_spk
+            && (session.spk_muted || session.spk_volume < 0.02)
+        {
+            self.set_live_session_volume_and_mute(
+                &session.key,
+                &pair.speaker_id,
+                Some(session.spk_volume),
+                Some(session.spk_muted),
+            );
+        }
+    }
+
     pub fn set_app_mute_fast(
         &self,
         session: &AppSession,
@@ -1548,83 +1674,79 @@ impl AudioEngine {
         is_dual_mode: bool,
     ) {
         let pair = self.device_pair();
-        if is_spk {
-            for sub in &session.spk_subkeys {
-                Self::set_property_store_mute(sub, muted);
-            }
-            Self::save_app_persisted_state(
-                &session.key,
-                session.spk_volume,
-                muted,
-                session.phn_volume,
-                session.phn_muted,
-            );
-            let needs_spk_to_phn = is_dual_mode
-                && session.live_on_spk
-                && !session.live_on_phn
-                && !session.phn_muted
-                && session.phn_volume > 0.015;
-            if needs_spk_to_phn && (muted || session.spk_volume < 0.02) {
-                self.set_live_session_volume_and_mute(
-                    &session.key,
-                    &pair.speaker_id,
-                    Some(DUAL_FLOOR_SPK),
-                    Some(false),
-                );
-            } else {
-                self.set_live_session_volume_and_mute(
-                    &session.key,
-                    &pair.speaker_id,
-                    Some(session.spk_volume),
-                    Some(muted),
-                );
-            }
+        let (subkeys, spk_m, phn_m) = if is_spk {
+            (&session.spk_subkeys, muted, session.phn_muted)
         } else {
-            for sub in &session.phn_subkeys {
-                Self::set_property_store_mute(sub, muted);
-            }
-            Self::save_app_persisted_state(
-                &session.key,
-                session.spk_volume,
-                session.spk_muted,
+            (&session.phn_subkeys, session.spk_muted, muted)
+        };
+        for sub in subkeys {
+            Self::set_property_store_mute(sub, muted);
+        }
+        Self::save_app_persisted_state(
+            &session.key,
+            session.spk_volume,
+            spk_m,
+            session.phn_volume,
+            phn_m,
+        );
+
+        if is_spk {
+            let needs_floor = Self::mirror_needs_floor(
+                is_dual_mode,
+                session.live_on_spk,
+                session.live_on_phn,
+                session.phn_muted,
                 session.phn_volume,
-                muted,
             );
-            if !pair.phone_id.is_empty() {
-                let needs_phn_to_spk = is_dual_mode
-                    && session.live_on_phn
-                    && !session.live_on_spk
-                    && !session.spk_muted
-                    && session.spk_volume > 0.015;
-                if needs_phn_to_spk && (muted || session.phn_volume < 0.02) {
-                    self.set_live_session_volume_and_mute(
-                        &session.key,
-                        &pair.phone_id,
-                        Some(DUAL_FLOOR_SPK),
-                        Some(false),
-                    );
-                } else if !is_dual_mode || session.has_phn_session {
-                    self.set_live_session_volume_and_mute(
-                        &session.key,
-                        &pair.phone_id,
-                        Some(session.phn_volume),
-                        Some(muted),
-                    );
-                }
-            }
-            // Si el usuario acaba de mutear PHN en una app que estaba con piso artificial en SPK,
-            // restaurar el mute/volumen real en SPK.
-            if is_dual_mode
-                && muted
-                && session.live_on_spk
-                && (session.spk_muted || session.spk_volume < 0.02)
-            {
-                self.set_live_session_volume_and_mute(
-                    &session.key,
-                    &pair.speaker_id,
-                    Some(session.spk_volume),
-                    Some(session.spk_muted),
-                );
+            let (lvl, mute_arg) = if needs_floor && (muted || session.spk_volume < 0.02) {
+                (Some(DUAL_FLOOR_SPK), Some(false))
+            } else {
+                (Some(session.spk_volume), Some(muted))
+            };
+            self.set_live_session_volume_and_mute(&session.key, &pair.speaker_id, lvl, mute_arg);
+        } else {
+            self.apply_live_mute_for_phone(session, &pair, muted, is_dual_mode);
+        }
+    }
+
+    fn push_mirror_route(
+        routes: &mut Vec<MirrorRoute>,
+        app_key: &str,
+        pid: u32,
+        target_device_id: &str,
+        gain: f32,
+    ) {
+        routes.push(MirrorRoute {
+            app_key: app_key.to_string(),
+            pid,
+            target_device_id: target_device_id.to_string(),
+            gain,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_directional_mirror_routes(
+        routes: &mut Vec<MirrorRoute>,
+        app_key: &str,
+        src_pids: &[u32],
+        src_vol: f32,
+        src_muted: bool,
+        dst_vol: f32,
+        dst_muted: bool,
+        dst_id: &str,
+    ) {
+        if dst_muted || dst_vol <= 0.015 {
+            return;
+        }
+        let eff_src = if src_muted || src_vol < 0.02 {
+            DUAL_FLOOR_SPK
+        } else {
+            src_vol
+        };
+        let gain = (dst_vol / eff_src.max(DUAL_FLOOR_SPK)).clamp(0.0, 68.0);
+        for &pid in src_pids {
+            if pid != 0 {
+                Self::push_mirror_route(routes, app_key, pid, dst_id, gain);
             }
         }
     }
@@ -1646,47 +1768,31 @@ impl AudioEngine {
         }
         let mut routes = Vec::new();
         for s in sessions {
-            // Si ya suena nativamente en ambos endpoints, no duplicar (evita eco).
             if s.live_on_spk && s.live_on_phn {
                 continue;
             }
-            // Caso 1: App reproduciendo nativamente en SPK -> duplicar hacia PHN si PHN está activo.
-            if s.live_on_spk && !s.phn_muted && s.phn_volume > 0.015 {
-                let eff_src = if s.spk_muted || s.spk_volume < 0.02 {
-                    DUAL_FLOOR_SPK
-                } else {
-                    s.spk_volume
-                };
-                let gain = (s.phn_volume / eff_src.max(DUAL_FLOOR_SPK)).clamp(0.0, 68.0);
-                for &pid in &s.spk_pids {
-                    if pid != 0 {
-                        routes.push(MirrorRoute {
-                            app_key: s.key.clone(),
-                            pid,
-                            target_device_id: phn_id.to_string(),
-                            gain,
-                        });
-                    }
-                }
-            }
-            // Caso 2: App fijada por Windows/app a PHN -> duplicar hacia SPK si SPK está activo.
-            else if s.live_on_phn && !s.spk_muted && s.spk_volume > 0.015 {
-                let eff_src = if s.phn_muted || s.phn_volume < 0.02 {
-                    DUAL_FLOOR_SPK
-                } else {
-                    s.phn_volume
-                };
-                let gain = (s.spk_volume / eff_src.max(DUAL_FLOOR_SPK)).clamp(0.0, 68.0);
-                for &pid in &s.phn_pids {
-                    if pid != 0 {
-                        routes.push(MirrorRoute {
-                            app_key: s.key.clone(),
-                            pid,
-                            target_device_id: spk_id.to_string(),
-                            gain,
-                        });
-                    }
-                }
+            if s.live_on_spk {
+                Self::push_directional_mirror_routes(
+                    &mut routes,
+                    &s.key,
+                    &s.spk_pids,
+                    s.spk_volume,
+                    s.spk_muted,
+                    s.phn_volume,
+                    s.phn_muted,
+                    phn_id,
+                );
+            } else if s.live_on_phn {
+                Self::push_directional_mirror_routes(
+                    &mut routes,
+                    &s.key,
+                    &s.phn_pids,
+                    s.phn_volume,
+                    s.phn_muted,
+                    s.spk_volume,
+                    s.spk_muted,
+                    spk_id,
+                );
             }
         }
         routes
@@ -1698,9 +1804,14 @@ impl AudioEngine {
         let pair = self.device_pair();
         for s in sessions {
             if is_dual_mode {
-                let needs_spk_to_phn =
-                    s.live_on_spk && !s.live_on_phn && !s.phn_muted && s.phn_volume > 0.015;
-                if needs_spk_to_phn && (s.spk_muted || s.spk_volume < 0.02) {
+                let spk_floor = Self::mirror_needs_floor(
+                    true,
+                    s.live_on_spk,
+                    s.live_on_phn,
+                    s.phn_muted,
+                    s.phn_volume,
+                );
+                if spk_floor && (s.spk_muted || s.spk_volume < 0.02) {
                     self.set_live_session_volume_and_mute(
                         &s.key,
                         &pair.speaker_id,
@@ -1708,12 +1819,15 @@ impl AudioEngine {
                         Some(false),
                     );
                 }
-                let needs_phn_to_spk = !pair.phone_id.is_empty()
-                    && s.live_on_phn
-                    && !s.live_on_spk
-                    && !s.spk_muted
-                    && s.spk_volume > 0.015;
-                if needs_phn_to_spk && (s.phn_muted || s.phn_volume < 0.02) {
+                let phn_floor = !pair.phone_id.is_empty()
+                    && Self::mirror_needs_floor(
+                        true,
+                        s.live_on_phn,
+                        s.live_on_spk,
+                        s.spk_muted,
+                        s.spk_volume,
+                    );
+                if phn_floor && (s.phn_muted || s.phn_volume < 0.02) {
                     self.set_live_session_volume_and_mute(
                         &s.key,
                         &pair.phone_id,
@@ -1722,7 +1836,6 @@ impl AudioEngine {
                     );
                 }
             } else {
-                // Al volver a modo simple, restaurar mute/volumen real si estaba en piso artificial.
                 if s.has_spk_session && (s.spk_muted || s.spk_volume < 0.02) {
                     self.set_live_session_volume_and_mute(
                         &s.key,
@@ -1746,6 +1859,60 @@ impl AudioEngine {
         }
     }
 
+    fn visit_app_device_sessions<F>(app_key: &str, device_id: &str, mut visitor: F)
+    where
+        F: FnMut(&IAudioSessionControl2, &ISimpleAudioVolume) -> bool,
+    {
+        if device_id.is_empty() {
+            return;
+        }
+        let my_pid = std::process::id();
+        // SAFETY: Inicializa enumerador WASAPI COM y accede a interfaces de sesión del dispositivo especificado.
+        unsafe {
+            let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return;
+            };
+            let mut scratch = Vec::new();
+            let pcwstr = device_id_to_pcwstr(device_id, &mut scratch);
+            let Ok(dev) = enumerator.GetDevice(pcwstr) else {
+                return;
+            };
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                return;
+            };
+            let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+                return;
+            };
+            let Ok(sc) = session_enum.GetCount() else {
+                return;
+            };
+            let mut pid_fallback: Option<HashMap<u32, String>> = None;
+            for s in 0..sc {
+                let Ok(session) = session_enum.GetSession(s) else {
+                    continue;
+                };
+                let (Ok(ctrl2), Ok(vol)) = (
+                    session.cast::<IAudioSessionControl2>(),
+                    session.cast::<ISimpleAudioVolume>(),
+                ) else {
+                    continue;
+                };
+                let Ok(pid) = ctrl2.GetProcessId() else {
+                    continue;
+                };
+                if pid == my_pid {
+                    continue;
+                }
+                let key = Self::get_process_key_lazy(pid, &mut pid_fallback);
+                if key.eq_ignore_ascii_case(app_key) && visitor(&ctrl2, &vol) {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Aplica volumen y/o mute en una sola pasada COM sobre las sesiones WASAPI del dispositivo.
     pub fn set_live_session_volume_and_mute(
         &self,
@@ -1757,53 +1924,18 @@ impl AudioEngine {
         if device_id.is_empty() || (level.is_none() && muted.is_none()) {
             return;
         }
-        let my_pid = std::process::id();
-        unsafe {
-            if let Ok(enumerator) =
-                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            {
-                let mut scratch = Vec::new();
-                let pcwstr = device_id_to_pcwstr(device_id, &mut scratch);
-                if let Ok(dev) = enumerator.GetDevice(pcwstr) {
-                    if let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
-                        if let Ok(session_enum) = mgr.GetSessionEnumerator() {
-                            if let Ok(sc) = session_enum.GetCount() {
-                                let mut pid_fallback: Option<HashMap<u32, String>> = None;
-                                for s in 0..sc {
-                                    if let Ok(session) = session_enum.GetSession(s) {
-                                        if let (Ok(ctrl2), Ok(vol)) = (
-                                            session.cast::<IAudioSessionControl2>(),
-                                            session.cast::<ISimpleAudioVolume>(),
-                                        ) {
-                                            if let Ok(pid) = ctrl2.GetProcessId() {
-                                                if pid == my_pid {
-                                                    continue;
-                                                }
-                                                let key = Self::get_process_key_lazy(
-                                                    pid,
-                                                    &mut pid_fallback,
-                                                );
-                                                if key.eq_ignore_ascii_case(app_key) {
-                                                    if let Some(lvl) = level {
-                                                        let _ = vol.SetMasterVolume(
-                                                            sanitize_unit_float(lvl, 1.0),
-                                                            std::ptr::null(),
-                                                        );
-                                                    }
-                                                    if let Some(m) = muted {
-                                                        let _ = vol.SetMute(m, std::ptr::null());
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+        Self::visit_app_device_sessions(app_key, device_id, |_ctrl2, vol| {
+            // SAFETY: `vol` es una interfaz COM ISimpleAudioVolume válida dentro del alcance de enumeración.
+            unsafe {
+                if let Some(lvl) = level {
+                    let _ = vol.SetMasterVolume(sanitize_unit_float(lvl, 1.0), std::ptr::null());
+                }
+                if let Some(m) = muted {
+                    let _ = vol.SetMute(m, std::ptr::null());
                 }
             }
-        }
+            false
+        });
     }
 
     pub fn set_live_session_volume(&self, app_key: &str, device_id: &str, level: f32) {
@@ -1812,54 +1944,29 @@ impl AudioEngine {
 
     /// Prioriza sesiones activas (`AudioSessionStateActive`) sobre sesiones inactivas.
     pub fn get_live_session_volume(&self, app_key: &str, device_id: &str) -> Option<f32> {
-        let my_pid = std::process::id();
+        let mut active_vol: Option<f32> = None;
         let mut fallback_vol: Option<f32> = None;
-        unsafe {
-            let enumerator =
-                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .ok()?;
-            let mut scratch = Vec::new();
-            let pcwstr = device_id_to_pcwstr(device_id, &mut scratch);
-            let dev = enumerator.GetDevice(pcwstr).ok()?;
-            let mgr = dev
-                .Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
-                .ok()?;
-            let session_enum = mgr.GetSessionEnumerator().ok()?;
-            let sc = session_enum.GetCount().ok()?;
-            let mut pid_fallback: Option<HashMap<u32, String>> = None;
-
-            for s in 0..sc {
-                if let Ok(session) = session_enum.GetSession(s) {
-                    if let (Ok(ctrl2), Ok(vol)) = (
-                        session.cast::<IAudioSessionControl2>(),
-                        session.cast::<ISimpleAudioVolume>(),
-                    ) {
-                        if let Ok(pid) = ctrl2.GetProcessId() {
-                            if pid == my_pid {
-                                continue;
-                            }
-                            let key = Self::get_process_key_lazy(pid, &mut pid_fallback);
-                            if key.eq_ignore_ascii_case(app_key) {
-                                if let Ok(v) = vol.GetMasterVolume() {
-                                    let safe_v = sanitize_unit_float(v, 1.0);
-                                    if ctrl2
-                                        .GetState()
-                                        .map(|st| st == AudioSessionStateActive)
-                                        .unwrap_or(false)
-                                    {
-                                        return Some(safe_v);
-                                    }
-                                    if fallback_vol.is_none() {
-                                        fallback_vol = Some(safe_v);
-                                    }
-                                }
-                            }
-                        }
+        Self::visit_app_device_sessions(app_key, device_id, |ctrl2, vol| {
+            // SAFETY: `ctrl2` y `vol` son interfaces COM válidas mientras se ejecuta el callback.
+            unsafe {
+                if let Ok(v) = vol.GetMasterVolume() {
+                    let safe_v = sanitize_unit_float(v, 1.0);
+                    let is_active = ctrl2
+                        .GetState()
+                        .map(|st| st == AudioSessionStateActive)
+                        .unwrap_or(false);
+                    if is_active {
+                        active_vol = Some(safe_v);
+                        return true;
+                    }
+                    if fallback_vol.is_none() {
+                        fallback_vol = Some(safe_v);
                     }
                 }
             }
-        }
-        fallback_vol
+            false
+        });
+        active_vol.or(fallback_vol)
     }
 
     pub fn save_app_persisted_state(
@@ -1869,9 +1976,10 @@ impl AudioEngine {
         phn_vol: f32,
         phn_m: bool,
     ) {
+        let subkey = format!("Software\\DualAudioMixer\\Apps\\{}", key);
+        let subkey_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `subkey_wide` es una cadena UTF-16 NUL-terminada bajo HKCU y `hkey` se cierra al terminar.
         unsafe {
-            let subkey = format!("Software\\DualAudioMixer\\Apps\\{}", key);
-            let subkey_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
             let mut hkey = HKEY::default();
             if RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -1900,10 +2008,31 @@ impl AudioEngine {
         }
     }
 
+    // SAFETY: `hkey` debe ser una clave de Registro válida abierta con KEY_READ.
+    unsafe fn read_reg_dword_or(hkey: HKEY, name: PCWSTR, default: u32) -> u32 {
+        let mut val = default;
+        let mut sz = 4u32;
+        if RegQueryValueExW(
+            hkey,
+            name,
+            None,
+            None,
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut sz),
+        )
+        .is_ok()
+        {
+            val
+        } else {
+            default
+        }
+    }
+
     pub fn load_app_persisted_state(key: &str) -> Option<(f32, bool, f32, bool)> {
+        let subkey = format!("Software\\DualAudioMixer\\Apps\\{}", key);
+        let subkey_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `subkey_wide` es UTF-16 NUL-terminado bajo HKCU y `hkey` se cierra antes de retornar.
         unsafe {
-            let subkey = format!("Software\\DualAudioMixer\\Apps\\{}", key);
-            let subkey_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
             let mut hkey = HKEY::default();
             if RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -1914,47 +2043,10 @@ impl AudioEngine {
             )
             .is_ok()
             {
-                let mut sv: u32 = 1000;
-                let mut sm: u32 = 0;
-                let mut pv: u32 = 1000;
-                let mut pm: u32 = 0;
-                let mut sz = 4u32;
-
-                let _ = RegQueryValueExW(
-                    hkey,
-                    w!("SpkVol"),
-                    None,
-                    None,
-                    Some(&mut sv as *mut _ as *mut u8),
-                    Some(&mut sz),
-                );
-                sz = 4;
-                let _ = RegQueryValueExW(
-                    hkey,
-                    w!("SpkMute"),
-                    None,
-                    None,
-                    Some(&mut sm as *mut _ as *mut u8),
-                    Some(&mut sz),
-                );
-                sz = 4;
-                let _ = RegQueryValueExW(
-                    hkey,
-                    w!("PhnVol"),
-                    None,
-                    None,
-                    Some(&mut pv as *mut _ as *mut u8),
-                    Some(&mut sz),
-                );
-                sz = 4;
-                let _ = RegQueryValueExW(
-                    hkey,
-                    w!("PhnMute"),
-                    None,
-                    None,
-                    Some(&mut pm as *mut _ as *mut u8),
-                    Some(&mut sz),
-                );
+                let sv = Self::read_reg_dword_or(hkey, w!("SpkVol"), 1000);
+                let sm = Self::read_reg_dword_or(hkey, w!("SpkMute"), 0);
+                let pv = Self::read_reg_dword_or(hkey, w!("PhnVol"), 1000);
+                let pm = Self::read_reg_dword_or(hkey, w!("PhnMute"), 0);
                 let _ = RegCloseKey(hkey);
 
                 return Some((
@@ -1983,6 +2075,7 @@ impl AudioEngine {
     }
 
     fn query_process_filename(pid: u32) -> Option<String> {
+        // SAFETY: `OpenProcess` abre solo consulta de ruta y cierra el handle inmediatamente después.
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                 let mut name_buf = [0u16; 1024];
@@ -2080,12 +2173,48 @@ impl AudioEngine {
         )
     }
 
+    fn spawn_mirror_worker_handle(
+        pid: u32,
+        target_device_id: String,
+        gain_val: f32,
+    ) -> MirrorWorkerHandle {
+        let running = Arc::new(AtomicBool::new(true));
+        let gain = Arc::new(AtomicU32::new(gain_val.to_bits()));
+        let flag_c = Arc::clone(&running);
+        let gain_c = Arc::clone(&gain);
+        let handle = thread::spawn(move || {
+            let _guard = ResetBoolOnDrop(Arc::clone(&flag_c));
+            // SAFETY: El hilo worker inicializa su propio departamento COM MTA antes de activar WASAPI y lo cierra al salir.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                Self::process_loopback_worker(pid, target_device_id, flag_c, gain_c);
+                CoUninitialize();
+            }
+        });
+        MirrorWorkerHandle {
+            running,
+            gain,
+            thread: Some(handle),
+        }
+    }
+
+    fn insert_spawned_mirror_worker(
+        map: &mut HashMap<(u32, String), MirrorWorkerHandle>,
+        pid: u32,
+        target_id: &str,
+        gain_val: f32,
+    ) {
+        let key_str = target_id.to_string();
+        let handle = Self::spawn_mirror_worker_handle(pid, key_str.clone(), gain_val);
+        map.insert((pid, key_str), handle);
+    }
+
     /// Sincroniza los workers de Process Loopback per-app con la lista de rutas activas.
     /// - Detiene workers que ya no corresponden (ej. app muteada en destino o salida de Modo Dual).
     /// - Actualiza atómicamente la ganancia de workers ya activos (lock-free).
     /// - Crea un worker nuevo solo para `(pid, target_device_id)` nuevos.
     pub fn sync_mirror_routes(&self, routes: &[MirrorRoute]) {
-        let mut desired: HashMap<(u32, String), f32> = HashMap::with_capacity(routes.len());
+        let mut desired: HashMap<(u32, &str), f32> = HashMap::with_capacity(routes.len());
         for r in routes {
             if r.target_device_id.is_empty() {
                 continue;
@@ -2095,50 +2224,35 @@ impl AudioEngine {
             } else {
                 1.0
             };
-            desired.insert((r.pid, r.target_device_id.clone()), safe_gain);
+            desired.insert((r.pid, r.target_device_id.as_str()), safe_gain);
         }
 
         let mut to_join: Vec<MirrorWorkerHandle> = Vec::new();
         {
             let mut map = self.mirrors.lock().unwrap_or_else(|e| e.into_inner());
-
-            let remove_keys: Vec<(u32, String)> = map
-                .iter()
-                .filter(|(k, h)| !desired.contains_key(*k) || !h.running.load(Ordering::SeqCst))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in remove_keys {
-                if let Some(h) = map.remove(&k) {
+            let mut keep: HashMap<(u32, String), MirrorWorkerHandle> =
+                HashMap::with_capacity(map.len());
+            for (k, h) in map.drain() {
+                if desired.contains_key(&(k.0, k.1.as_str())) && h.running.load(Ordering::SeqCst) {
+                    keep.insert(k, h);
+                } else {
                     h.running.store(false, Ordering::SeqCst);
                     to_join.push(h);
                 }
             }
+            *map = keep;
 
-            for ((pid, target_device_id), &gain_val) in &desired {
-                let key = (*pid, target_device_id.clone());
-                if let Some(existing) = map.get(&key) {
-                    existing.gain.store(gain_val.to_bits(), Ordering::Release);
-                } else {
-                    let running = Arc::new(AtomicBool::new(true));
-                    let gain = Arc::new(AtomicU32::new(gain_val.to_bits()));
-                    let flag_c = running.clone();
-                    let gain_c = gain.clone();
-                    let pid_val = *pid;
-                    let target_c = target_device_id.clone();
-                    let handle = thread::spawn(move || unsafe {
-                        let _guard = ResetBoolOnDrop(flag_c.clone());
-                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                        Self::process_loopback_worker(pid_val, target_c, flag_c, gain_c);
-                        CoUninitialize();
-                    });
-                    map.insert(
-                        key,
-                        MirrorWorkerHandle {
-                            running,
-                            gain,
-                            thread: Some(handle),
-                        },
-                    );
+            for ((pid, target_id), gain_val) in desired {
+                let mut updated = false;
+                for (k, existing) in map.iter() {
+                    if k.0 == pid && k.1 == target_id {
+                        existing.gain.store(gain_val.to_bits(), Ordering::Release);
+                        updated = true;
+                        break;
+                    }
+                }
+                if !updated {
+                    Self::insert_spawned_mirror_worker(&mut map, pid, target_id, gain_val);
                 }
             }
         }
@@ -2148,6 +2262,7 @@ impl AudioEngine {
         }
     }
 
+    // SAFETY: Requiere COM inicializado en el hilo; los parámetros `AUDIOCLIENT_ACTIVATION_PARAMS` viven hasta `WaitForSingleObject`.
     unsafe fn activate_process_loopback_client(pid: u32) -> Option<IAudioClient> {
         let ev = CreateEventW(None, false, false, PCWSTR::null()).ok()?;
         let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
@@ -2200,6 +2315,7 @@ impl AudioEngine {
             .and_then(|mut g| g.take())
     }
 
+    // SAFETY: `p_format` debe ser nulo o apuntar a una estructura WAVEFORMATEX asignada por WASAPI válida.
     unsafe fn is_ieee_float_32(p_format: *const WAVEFORMATEX) -> bool {
         if p_format.is_null() {
             return false;
@@ -2219,6 +2335,7 @@ impl AudioEngine {
         false
     }
 
+    // SAFETY: Requiere COM inicializado en el hilo worker actual.
     unsafe fn process_loopback_worker(
         pid: u32,
         target_device_id: String,
@@ -2240,6 +2357,153 @@ impl AudioEngine {
         }
     }
 
+    // SAFETY: `p_format` debe apuntar a un WAVEFORMATEX válido mientras se inicializan ambos clientes WASAPI.
+    unsafe fn init_loopback_capture_client(
+        pid: u32,
+        p_format: *const WAVEFORMATEX,
+        buffer_hns: i64,
+    ) -> Option<(IAudioClient, Option<HANDLE>)> {
+        let client_cap = Self::activate_process_loopback_client(pid)?;
+        if let Ok(ev) = CreateEventW(None, false, false, PCWSTR::null()) {
+            let init_ok = client_cap
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    STREAMFLAGS_LOOPBACK | STREAMFLAGS_EVENTCALLBACK,
+                    buffer_hns,
+                    0,
+                    p_format,
+                    None,
+                )
+                .is_ok();
+            if init_ok && client_cap.SetEventHandle(ev).is_ok() {
+                return Some((client_cap, Some(ev)));
+            }
+            let _ = CloseHandle(ev);
+        }
+
+        let fallback_cap = Self::activate_process_loopback_client(pid)?;
+        if fallback_cap
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                STREAMFLAGS_LOOPBACK,
+                buffer_hns,
+                0,
+                p_format,
+                None,
+            )
+            .is_ok()
+        {
+            return Some((fallback_cap, None));
+        }
+        None
+    }
+
+    fn apply_float32_gain_with_limiter(
+        src: &[f32],
+        dst: &mut [f32],
+        channels: usize,
+        target_gain: f32,
+        current_gain: &mut f32,
+    ) {
+        let total_frames = (src.len() / channels).max(1);
+        let max_rise_per_frame = 0.5f32 / (total_frames as f32);
+        let fall_per_frame = if target_gain < *current_gain {
+            (*current_gain - target_gain) / (total_frames as f32)
+        } else {
+            0.0
+        };
+
+        for frame_idx in 0..total_frames {
+            let base = frame_idx * channels;
+            let mut frame_peak = 0.0f32;
+            for ch in 0..channels {
+                frame_peak = frame_peak.max(src[base + ch].abs());
+            }
+
+            if target_gain < *current_gain {
+                *current_gain = (*current_gain - fall_per_frame).max(target_gain);
+            } else if target_gain > *current_gain {
+                *current_gain = (*current_gain + max_rise_per_frame).min(target_gain);
+            }
+
+            if frame_peak * *current_gain > 0.92 {
+                *current_gain = (0.92 / frame_peak.max(0.0001)).min(*current_gain);
+            }
+
+            for ch in 0..channels {
+                dst[base + ch] = (src[base + ch] * *current_gain).clamp(-0.95, 0.95);
+            }
+        }
+    }
+
+    // SAFETY: `capture`, `client_ren` y `render` deben estar iniciados; los punteros de buffer son exclusivos hasta ReleaseBuffer.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn drain_loopback_packets(
+        capture: &IAudioCaptureClient,
+        client_ren: &IAudioClient,
+        render: &IAudioRenderClient,
+        ren_buf_frames: u32,
+        block_align: usize,
+        channels: usize,
+        is_float32: bool,
+        silent_flag: u32,
+        running: &Arc<AtomicBool>,
+        gain: &Arc<AtomicU32>,
+        current_gain: &mut f32,
+        mut packet_size: u32,
+    ) -> bool {
+        while packet_size > 0 && running.load(Ordering::SeqCst) {
+            let mut p_data = std::ptr::null_mut();
+            let mut num_frames = 0u32;
+            let mut flags = 0u32;
+
+            if capture
+                .GetBuffer(&mut p_data, &mut num_frames, &mut flags, None, None)
+                .is_err()
+            {
+                return true;
+            }
+
+            let padding = client_ren.GetCurrentPadding().unwrap_or(0);
+            let available = ren_buf_frames.saturating_sub(padding);
+            if num_frames > 0 && available >= num_frames {
+                if let Ok(p_render_data) = render.GetBuffer(num_frames) {
+                    let bytes_to_copy = (num_frames as usize) * block_align;
+                    let target_gain = f32::from_bits(gain.load(Ordering::Acquire));
+                    let is_silent = (flags & silent_flag) != 0;
+
+                    if is_silent || target_gain <= 0.001 {
+                        std::ptr::write_bytes(p_render_data, 0, bytes_to_copy);
+                        *current_gain = target_gain;
+                    } else if is_float32 {
+                        let num_floats = bytes_to_copy / std::mem::size_of::<f32>();
+                        let src = std::slice::from_raw_parts(p_data as *const f32, num_floats);
+                        let dst =
+                            std::slice::from_raw_parts_mut(p_render_data as *mut f32, num_floats);
+                        Self::apply_float32_gain_with_limiter(
+                            src,
+                            dst,
+                            channels,
+                            target_gain,
+                            current_gain,
+                        );
+                    } else {
+                        std::ptr::copy_nonoverlapping(p_data, p_render_data, bytes_to_copy);
+                    }
+                    let _ = render.ReleaseBuffer(num_frames, 0);
+                }
+            }
+            let _ = capture.ReleaseBuffer(num_frames);
+
+            match capture.GetNextPacketSize() {
+                Ok(next) => packet_size = next,
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    // SAFETY: Requiere COM inicializado en el hilo worker; libera `p_format` y `h_event` antes de salir.
     unsafe fn run_process_loopback_session(
         pid: u32,
         target_device_id: &str,
@@ -2249,102 +2513,50 @@ impl AudioEngine {
         if target_device_id.is_empty() {
             return false;
         }
-        let enumerator: IMMDeviceEnumerator =
-            match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
-                Ok(e) => e,
-                Err(_) => return false,
-            };
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
 
         let mut scratch = Vec::new();
         let target_w = device_id_to_pcwstr(target_device_id, &mut scratch);
-        let dev_ren = match enumerator.GetDevice(target_w) {
-            Ok(d) => d,
-            Err(_) => return true,
+        let Ok(dev_ren) = enumerator.GetDevice(target_w) else {
+            return true;
         };
-        let client_ren: IAudioClient = match dev_ren.Activate(CLSCTX_ALL, None) {
-            Ok(c) => c,
-            Err(_) => return true,
+        let Ok(client_ren) = dev_ren.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+            return true;
         };
 
         // VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK no implementa GetMixFormat();
         // usamos el MixFormat del dispositivo destino para coincidir 1:1 en canales y Hz.
-        let p_format = match client_ren.GetMixFormat() {
-            Ok(f) => f,
-            Err(_) => return true,
+        let Ok(p_format) = client_ren.GetMixFormat() else {
+            return true;
         };
-
         let is_float32 = Self::is_ieee_float_32(p_format);
         let fmt = std::ptr::read_unaligned(p_format);
         let block_align = fmt.nBlockAlign as usize;
         let channels = (fmt.nChannels as usize).max(1);
-
         let buffer_hns: i64 = 500_000;
 
-        let mut client_cap = match Self::activate_process_loopback_client(pid) {
-            Some(c) => c,
-            None => {
-                CoTaskMemFree(Some(p_format as *const c_void));
-                return true;
-            }
-        };
-
-        let mut h_event: Option<HANDLE> = None;
-        let mut cap_ok = false;
-        if let Ok(ev) = CreateEventW(None, false, false, PCWSTR::null()) {
-            if client_cap
+        let cap_opt = Self::init_loopback_capture_client(pid, p_format, buffer_hns);
+        let ren_ok = cap_opt.is_some()
+            && client_ren
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
-                    STREAMFLAGS_LOOPBACK | STREAMFLAGS_EVENTCALLBACK,
+                    STREAMFLAGS_AUTOCONVERTPCM | STREAMFLAGS_SRC_DEFAULT_QUALITY,
                     buffer_hns,
                     0,
                     p_format,
                     None,
                 )
-                .is_ok()
-                && client_cap.SetEventHandle(ev).is_ok()
-            {
-                h_event = Some(ev);
-                cap_ok = true;
-            } else {
-                let _ = CloseHandle(ev);
-            }
-        }
-
-        if !cap_ok {
-            client_cap = match Self::activate_process_loopback_client(pid) {
-                Some(c) => c,
-                None => {
-                    CoTaskMemFree(Some(p_format as *const c_void));
-                    return true;
-                }
-            };
-            if client_cap
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    STREAMFLAGS_LOOPBACK,
-                    buffer_hns,
-                    0,
-                    p_format,
-                    None,
-                )
-                .is_err()
-            {
-                CoTaskMemFree(Some(p_format as *const c_void));
-                return true;
-            }
-        }
-
-        let ren_init = client_ren.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            STREAMFLAGS_AUTOCONVERTPCM | STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            buffer_hns,
-            0,
-            p_format,
-            None,
-        );
+                .is_ok();
         CoTaskMemFree(Some(p_format as *const c_void));
 
-        if ren_init.is_err() {
+        let Some((client_cap, h_event)) = cap_opt else {
+            return true;
+        };
+        if !ren_ok {
             if let Some(ev) = h_event {
                 let _ = CloseHandle(ev);
             }
@@ -2352,23 +2564,14 @@ impl AudioEngine {
         }
 
         let ren_buf_frames = client_ren.GetBufferSize().unwrap_or(0);
-        let capture: IAudioCaptureClient = match client_cap.GetService() {
-            Ok(c) => c,
-            Err(_) => {
-                if let Some(ev) = h_event {
-                    let _ = CloseHandle(ev);
-                }
-                return true;
+        let (Ok(capture), Ok(render)) = (
+            client_cap.GetService::<IAudioCaptureClient>(),
+            client_ren.GetService::<IAudioRenderClient>(),
+        ) else {
+            if let Some(ev) = h_event {
+                let _ = CloseHandle(ev);
             }
-        };
-        let render: IAudioRenderClient = match client_ren.GetService() {
-            Ok(r) => r,
-            Err(_) => {
-                if let Some(ev) = h_event {
-                    let _ = CloseHandle(ev);
-                }
-                return true;
-            }
+            return true;
         };
 
         let _ = client_cap.Start();
@@ -2379,136 +2582,34 @@ impl AudioEngine {
         let silent_flag = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
 
         while running.load(Ordering::SeqCst) {
-            match capture.GetNextPacketSize() {
-                Ok(mut packet_size) => {
-                    if packet_size == 0 {
-                        if let Some(ev) = h_event {
-                            let _ = WaitForSingleObject(ev, 15);
-                        } else {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        continue;
-                    }
-
-                    while packet_size > 0 && running.load(Ordering::SeqCst) {
-                        let mut p_data = std::ptr::null_mut();
-                        let mut num_frames = 0u32;
-                        let mut flags = 0u32;
-
-                        match capture.GetBuffer(
-                            &mut p_data,
-                            &mut num_frames,
-                            &mut flags,
-                            None,
-                            None,
-                        ) {
-                            Ok(()) => {
-                                if num_frames > 0 {
-                                    let padding = client_ren.GetCurrentPadding().unwrap_or(0);
-                                    let available = ren_buf_frames.saturating_sub(padding);
-                                    if available >= num_frames {
-                                        if let Ok(p_render_data) = render.GetBuffer(num_frames) {
-                                            let bytes_to_copy = (num_frames as usize) * block_align;
-                                            let target_gain =
-                                                f32::from_bits(gain.load(Ordering::Acquire));
-
-                                            let is_silent = (flags & silent_flag) != 0;
-                                            if is_silent || target_gain <= 0.001 {
-                                                std::ptr::write_bytes(
-                                                    p_render_data,
-                                                    0,
-                                                    bytes_to_copy,
-                                                );
-                                                current_gain = target_gain;
-                                            } else if is_float32 {
-                                                let num_floats =
-                                                    bytes_to_copy / std::mem::size_of::<f32>();
-                                                let src = std::slice::from_raw_parts(
-                                                    p_data as *const f32,
-                                                    num_floats,
-                                                );
-                                                let dst = std::slice::from_raw_parts_mut(
-                                                    p_render_data as *mut f32,
-                                                    num_floats,
-                                                );
-                                                let total_frames = (num_floats / channels).max(1);
-                                                let max_rise_per_frame =
-                                                    0.5f32 / (total_frames as f32);
-                                                let fall_per_frame = if target_gain < current_gain {
-                                                    (current_gain - target_gain)
-                                                        / (total_frames as f32)
-                                                } else {
-                                                    0.0
-                                                };
-
-                                                // Procesamiento por frame (estéreo-enlazado, pasada única)
-                                                for frame_idx in 0..total_frames {
-                                                    let base = frame_idx * channels;
-                                                    let mut frame_peak = 0.0f32;
-                                                    for ch in 0..channels {
-                                                        frame_peak =
-                                                            frame_peak.max(src[base + ch].abs());
-                                                    }
-
-                                                    if target_gain < current_gain {
-                                                        current_gain = (current_gain
-                                                            - fall_per_frame)
-                                                            .max(target_gain);
-                                                    } else if target_gain > current_gain {
-                                                        current_gain = (current_gain
-                                                            + max_rise_per_frame)
-                                                            .min(target_gain);
-                                                    }
-
-                                                    if frame_peak * current_gain > 0.92 {
-                                                        current_gain = (0.92
-                                                            / frame_peak.max(0.0001))
-                                                        .min(current_gain);
-                                                    }
-
-                                                    for ch in 0..channels {
-                                                        dst[base + ch] = (src[base + ch]
-                                                            * current_gain)
-                                                            .clamp(-0.95, 0.95);
-                                                    }
-                                                }
-                                            } else {
-                                                // Fallback seguro si el dispositivo no usa IEEE float 32-bit
-                                                std::ptr::copy_nonoverlapping(
-                                                    p_data,
-                                                    p_render_data,
-                                                    bytes_to_copy,
-                                                );
-                                            }
-                                            let _ = render.ReleaseBuffer(num_frames, 0);
-                                        }
-                                    }
-                                }
-                                let _ = capture.ReleaseBuffer(num_frames);
-                            }
-                            Err(_) => {
-                                device_lost = true;
-                                break;
-                            }
-                        }
-
-                        match capture.GetNextPacketSize() {
-                            Ok(next) => packet_size = next,
-                            Err(_) => {
-                                device_lost = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if device_lost {
-                        break;
-                    }
+            let Ok(packet_size) = capture.GetNextPacketSize() else {
+                device_lost = true;
+                break;
+            };
+            if packet_size == 0 {
+                if let Some(ev) = h_event {
+                    let _ = WaitForSingleObject(ev, 15);
+                } else {
+                    thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => {
-                    device_lost = true;
-                    break;
-                }
+                continue;
+            }
+            device_lost = Self::drain_loopback_packets(
+                &capture,
+                &client_ren,
+                &render,
+                ren_buf_frames,
+                block_align,
+                channels,
+                is_float32,
+                silent_flag,
+                running,
+                gain,
+                &mut current_gain,
+                packet_size,
+            );
+            if device_lost {
+                break;
             }
         }
 

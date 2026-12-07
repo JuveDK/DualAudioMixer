@@ -120,6 +120,7 @@ fn snap_slider(raw: f32) -> f32 {
 }
 
 fn is_system_light_theme() -> bool {
+    // SAFETY: Consulta de DWORD en HKCU\...\Personalize con cierre garantizado del handle.
     unsafe {
         let mut hkey = HKEY::default();
         let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
@@ -142,6 +143,7 @@ fn is_system_light_theme() -> bool {
     }
 }
 
+// SAFETY: Crea y destruye recursos GDI locales válidos para generar un HICON de tamaño `size`.
 unsafe fn create_fluent_speaker_icon(size: i32) -> HICON {
     let hdc_screen = GetDC(None);
     let mem_dc = CreateCompatibleDC(hdc_screen);
@@ -244,6 +246,7 @@ unsafe fn create_fluent_speaker_icon(size: i32) -> HICON {
 }
 
 fn load_persisted_state() -> (bool, bool) {
+    // SAFETY: Lectura de DWORDs en HKCU\Software\DualAudioMixer con cierre del handle de Registro.
     unsafe {
         let mut hkey = HKEY::default();
         let subkey = w!("Software\\DualAudioMixer");
@@ -283,6 +286,7 @@ fn load_persisted_state() -> (bool, bool) {
 }
 
 fn save_persisted_state(spk: bool, phn: bool) {
+    // SAFETY: Escritura de DWORDs bajo HKCU\Software\DualAudioMixer con cierre garantizado del handle.
     unsafe {
         let mut hkey = HKEY::default();
         let subkey = w!("Software\\DualAudioMixer");
@@ -375,10 +379,176 @@ fn main() {
     let _ = real_main();
 }
 
+fn invalidate_window(hwnd: HWND) {
+    // SAFETY: `hwnd` es el handle válido de la ventana principal creada en el hilo UI.
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+// SAFETY: Inicializa fuentes GDI cacheadas en el hilo UI antes del primer WM_PAINT.
+unsafe fn init_ui_fonts() {
+    *FONTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(UiFonts {
+        f_title: create_font(15, true, false),
+        f_head: create_font(13, true, false),
+        f_normal: create_font(11, false, false),
+        f_small: create_font(10, false, false),
+        f_col_header: create_font(10, true, false),
+        f_badge: create_font(11, true, false),
+        f_icon_large: create_font(24, false, true),
+        f_icon_med: create_font(14, false, true),
+        f_icon_small: create_font(12, false, true),
+    });
+}
+
+// SAFETY: `hwnd` y `hinstance` deben ser válidos; registra iconos y el ícono en la bandeja del sistema.
+unsafe fn setup_window_icons_and_tray(
+    hwnd: HWND,
+    hinstance: HINSTANCE,
+    h_icon_class: HICON,
+    h_icon_small_class: HICON,
+) {
+    let mut h_icon = create_fluent_speaker_icon(16);
+    let mut mmres_mod = HMODULE(std::ptr::null_mut());
+    if h_icon.0.is_null() {
+        if let Ok(h_lib) = LoadLibraryExW(w!("mmres.dll"), None, LOAD_LIBRARY_AS_DATAFILE) {
+            if !h_lib.0.is_null() {
+                mmres_mod = h_lib;
+                if let Ok(icon) = LoadImageW(
+                    h_lib,
+                    PCWSTR(3004 as *const u16),
+                    IMAGE_ICON,
+                    16,
+                    16,
+                    LR_SHARED,
+                ) {
+                    h_icon = HICON(icon.0);
+                }
+            }
+        }
+    }
+    if h_icon.0.is_null() {
+        h_icon = ExtractIconW(hinstance, w!("shell32.dll"), 168);
+    }
+    if h_icon.0.is_null() {
+        h_icon = LoadIconW(None, IDI_APPLICATION).unwrap_or(HICON(std::ptr::null_mut()));
+    }
+
+    let h_icon_big = create_fluent_speaker_icon(32);
+    let icon_to_set_big = if !h_icon_big.0.is_null() {
+        h_icon_big
+    } else {
+        h_icon
+    };
+    SendMessageW(
+        hwnd,
+        WM_SETICON,
+        WPARAM(ICON_BIG as usize),
+        LPARAM(icon_to_set_big.0 as isize),
+    );
+    SendMessageW(
+        hwnd,
+        WM_SETICON,
+        WPARAM(ICON_SMALL as usize),
+        LPARAM(h_icon.0 as isize),
+    );
+
+    *ICONS.lock().unwrap_or_else(|e| e.into_inner()) = Some(OwnedIcons {
+        class_big: h_icon_class,
+        class_small: h_icon_small_class,
+        tray: h_icon,
+        win_big: h_icon_big,
+        mmres_mod,
+    });
+
+    let tip_str = "DualAudioMixer — Panel Divisor de Audio";
+    let mut tip_buf = [0u16; 128];
+    for (i, c) in tip_str.encode_utf16().take(127).enumerate() {
+        tip_buf[i] = c;
+    }
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: h_icon,
+        szTip: tip_buf,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+fn poll_dual_sessions() {
+    let should_poll = lock_state()
+        .as_ref()
+        .map(|s| s.speaker_active && s.phone_active && s.drag_target.is_none())
+        .unwrap_or(false);
+    if !should_poll {
+        return;
+    }
+    let Some(eng) = ENGINE.get() else {
+        return;
+    };
+    let live_sessions = eng.get_app_sessions();
+    sync_mirrors_unlocked(&live_sessions, true, eng);
+    let mut guard = lock_state();
+    if let Some(s) = guard.as_mut() {
+        if s.drag_target.is_none() {
+            s.sessions = live_sessions;
+        }
+    }
+}
+
+fn spawn_background_threads(
+    h_event: HANDLE,
+    hwnd: HWND,
+) -> (thread::JoinHandle<()>, thread::JoinHandle<()>) {
+    let event_raw = h_event.0 as usize;
+    let hwnd_raw = hwnd.0 as usize;
+    let ipc_thread = thread::spawn(move || {
+        let ev = HANDLE(event_raw as *mut _);
+        let target_hwnd = HWND(hwnd_raw as *mut _);
+        while !SHUTDOWN.load(Ordering::Acquire) {
+            // SAFETY: `ev` y `target_hwnd` permanecen vivos hasta que `SHUTDOWN` y `join()` terminen en `real_main`.
+            let signaled = unsafe { WaitForSingleObject(ev, 250) == WAIT_OBJECT_0 };
+            if SHUTDOWN.load(Ordering::Acquire) {
+                break;
+            }
+            if signaled {
+                // SAFETY: `target_hwnd` sigue vivo hasta después de `ipc_thread.join()`.
+                unsafe {
+                    let _ = PostMessageW(target_hwnd, WM_SHOW_FLYOUT, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    });
+
+    let dsp_thread = thread::spawn(move || {
+        // SAFETY: Hilo worker inicializa COM MTA y lo equilibra con CoUninitialize antes de salir.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        while !SHUTDOWN.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(300));
+            if SHUTDOWN.load(Ordering::Acquire) {
+                break;
+            }
+            poll_dual_sessions();
+        }
+        // SAFETY: Cierre COM emparejado con CoInitializeEx del inicio de `dsp_thread`.
+        unsafe {
+            CoUninitialize();
+        }
+    });
+
+    (ipc_thread, dsp_thread)
+}
+
 fn real_main() -> Result<()> {
+    // SAFETY: Ciclo de vida principal Win32/COM STA: mutex único, ventana flyout, loop de mensajes y limpieza en orden.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // Win32 UI + Shell requieren STA (COINIT_APARTMENTTHREADED)
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         let h_mutex = CreateMutexW(None, true, MUTEX_NAME_W)?;
@@ -402,13 +572,12 @@ fn real_main() -> Result<()> {
             spk_active = true;
             phn_active = false;
         }
-
         let spk_vol = engine.get_master_volume(&pair.speaker_id);
         let phn_vol = engine.get_master_volume(&pair.phone_id);
         let sessions = engine.get_app_sessions();
         apply_routing(&engine, spk_active, phn_active, &sessions);
 
-        let initial_state = AppState {
+        *lock_state() = Some(AppState {
             devices: pair,
             speaker_active: spk_active,
             phone_active: phn_active,
@@ -419,29 +588,14 @@ fn real_main() -> Result<()> {
             active_app_key: None,
             last_show_tick: GetTickCount64(),
             last_click_tick: 0,
-        };
-        *lock_state() = Some(initial_state);
+        });
         let _ = ENGINE.set(engine);
 
-        // Cachear fuentes GDI una sola vez
-        *FONTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(UiFonts {
-            f_title: create_font(15, true, false),
-            f_head: create_font(13, true, false),
-            f_normal: create_font(11, false, false),
-            f_small: create_font(10, false, false),
-            f_col_header: create_font(10, true, false),
-            f_badge: create_font(11, true, false),
-            f_icon_large: create_font(24, false, true),
-            f_icon_med: create_font(14, false, true),
-            f_icon_small: create_font(12, false, true),
-        });
-
+        init_ui_fonts();
         let hinstance = GetModuleHandleW(None)?;
         let class_name = w!("DualAudioMixerRustFlyout");
-
         let h_icon_class = create_fluent_speaker_icon(32);
         let h_icon_small_class = create_fluent_speaker_icon(16);
-
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -470,7 +624,6 @@ fn real_main() -> Result<()> {
             hinstance,
             None,
         )?;
-
         let corner_pref = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -478,126 +631,9 @@ fn real_main() -> Result<()> {
             &corner_pref as *const _ as *const c_void,
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
+        setup_window_icons_and_tray(hwnd, hinstance.into(), h_icon_class, h_icon_small_class);
 
-        let mut h_icon = create_fluent_speaker_icon(16);
-        let mut mmres_mod = HMODULE(std::ptr::null_mut());
-        if h_icon.0.is_null() {
-            if let Ok(h_lib) = LoadLibraryExW(w!("mmres.dll"), None, LOAD_LIBRARY_AS_DATAFILE) {
-                if !h_lib.0.is_null() {
-                    mmres_mod = h_lib;
-                    if let Ok(icon) = LoadImageW(
-                        h_lib,
-                        PCWSTR(3004 as *const u16),
-                        IMAGE_ICON,
-                        16,
-                        16,
-                        LR_SHARED,
-                    ) {
-                        h_icon = HICON(icon.0);
-                    }
-                }
-            }
-        }
-        if h_icon.0.is_null() {
-            h_icon = ExtractIconW(hinstance, w!("shell32.dll"), 168);
-        }
-        if h_icon.0.is_null() {
-            h_icon = LoadIconW(None, IDI_APPLICATION).unwrap_or(HICON(std::ptr::null_mut()));
-        }
-
-        let h_icon_big = create_fluent_speaker_icon(32);
-        let icon_to_set_big = if !h_icon_big.0.is_null() {
-            h_icon_big
-        } else {
-            h_icon
-        };
-        SendMessageW(
-            hwnd,
-            WM_SETICON,
-            WPARAM(ICON_BIG as usize),
-            LPARAM(icon_to_set_big.0 as isize),
-        );
-        SendMessageW(
-            hwnd,
-            WM_SETICON,
-            WPARAM(ICON_SMALL as usize),
-            LPARAM(h_icon.0 as isize),
-        );
-
-        *ICONS.lock().unwrap_or_else(|e| e.into_inner()) = Some(OwnedIcons {
-            class_big: h_icon_class,
-            class_small: h_icon_small_class,
-            tray: h_icon,
-            win_big: h_icon_big,
-            mmres_mod,
-        });
-
-        let tip_str = "DualAudioMixer — Panel Divisor de Audio";
-        let mut tip_buf = [0u16; 128];
-        for (i, c) in tip_str.encode_utf16().take(127).enumerate() {
-            tip_buf[i] = c;
-        }
-        let nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: TRAY_ICON_ID,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: WM_TRAY_ICON,
-            hIcon: h_icon,
-            szTip: tip_buf,
-            ..Default::default()
-        };
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-
-        // Hilo IPC para despertar el panel desde VolumeDispatcher u otra instancia
-        let event_raw = h_event.0 as usize;
-        let hwnd_raw = hwnd.0 as usize;
-        let ipc_thread = thread::spawn(move || {
-            let ev = HANDLE(event_raw as *mut _);
-            let target_hwnd = HWND(hwnd_raw as *mut _);
-            while !SHUTDOWN.load(Ordering::Acquire) {
-                let res = WaitForSingleObject(ev, 250);
-                if SHUTDOWN.load(Ordering::Acquire) {
-                    break;
-                }
-                if res == WAIT_OBJECT_0 {
-                    let _ = PostMessageW(target_hwnd, WM_SHOW_FLYOUT, WPARAM(0), LPARAM(0));
-                }
-            }
-        });
-
-        // Hilo ligero de sincronización Process Loopback per-app en modo simultáneo
-        // (lee estado real de Windows WASAPI sin sobreescribir cambios del usuario en Windows)
-        let dsp_thread = thread::spawn(move || {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            while !SHUTDOWN.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(300));
-                if SHUTDOWN.load(Ordering::Acquire) {
-                    break;
-                }
-                let should_poll = {
-                    let guard = lock_state();
-                    match guard.as_ref() {
-                        Some(s) => s.speaker_active && s.phone_active && s.drag_target.is_none(),
-                        None => false,
-                    }
-                };
-                if should_poll {
-                    if let Some(eng) = ENGINE.get() {
-                        let live_sessions = eng.get_app_sessions();
-                        sync_mirrors_unlocked(&live_sessions, true, eng);
-                        let mut guard = lock_state();
-                        if let Some(s) = guard.as_mut() {
-                            if s.drag_target.is_none() {
-                                s.sessions = live_sessions;
-                            }
-                        }
-                    }
-                }
-            }
-            CoUninitialize();
-        });
-
+        let (ipc_thread, dsp_thread) = spawn_background_threads(h_event, hwnd);
         if !is_silent {
             show_near_taskbar(hwnd);
         }
@@ -612,7 +648,6 @@ fn real_main() -> Result<()> {
             DispatchMessageW(&msg);
         }
 
-        // Apagado limpio de hilos, repetidor, handles y COM
         SHUTDOWN.store(true, Ordering::Release);
         let _ = SetEvent(h_event);
         if let Some(eng) = ENGINE.get() {
@@ -629,6 +664,7 @@ fn real_main() -> Result<()> {
 }
 
 fn hide_flyout(hwnd: HWND) {
+    // SAFETY: `hwnd` es la ventana principal; detiene timer, captura y la oculta.
     unsafe {
         let _ = KillTimer(hwnd, 1);
         let _ = ReleaseCapture();
@@ -637,6 +673,7 @@ fn hide_flyout(hwnd: HWND) {
 }
 
 fn show_near_taskbar(hwnd: HWND) {
+    // SAFETY: Posiciona y muestra el flyout principal usando métricas de área de trabajo del sistema.
     unsafe {
         let mut work_area = RECT::default();
         let got_wa = SystemParametersInfoW(
@@ -659,7 +696,6 @@ fn show_near_taskbar(hwnd: HWND) {
                 (screen_w - WINDOW_WIDTH - 16, screen_h - WINDOW_HEIGHT - 56)
             };
 
-        // Refrescar estado antes de mostrar (sin retener el lock durante COM)
         if let Some(engine) = ENGINE.get() {
             let pair = engine.refresh_device_pair();
             let spk_vol = engine.get_master_volume(&pair.speaker_id);
@@ -754,6 +790,7 @@ unsafe fn append_device_menu_items(
     }
 }
 
+// SAFETY: `hwnd` debe ser válido; ejecuta comandos del menú de selección de dispositivo en el hilo UI.
 unsafe fn handle_device_menu_command(hwnd: HWND, cmd_id: usize, endpoints: &[EndpointInfo]) {
     let Some(engine) = ENGINE.get() else {
         return;
@@ -792,6 +829,7 @@ unsafe fn handle_device_menu_command(hwnd: HWND, cmd_id: usize, endpoints: &[End
     }
 }
 
+// SAFETY: `hwnd` debe ser un HWND válido del hilo UI; el popup HMENU se destruye antes de retornar.
 unsafe fn show_card_device_menu(hwnd: HWND, is_speaker_card: bool) {
     let endpoints = AudioEngine::list_render_endpoints();
     if endpoints.is_empty() {
@@ -852,6 +890,7 @@ unsafe fn show_card_device_menu(hwnd: HWND, is_speaker_card: bool) {
     }
 }
 
+// SAFETY: `hwnd` debe ser un HWND válido; construye y destruye el menú contextual de la bandeja.
 unsafe fn show_tray_context_menu(hwnd: HWND) {
     let endpoints = AudioEngine::list_render_endpoints();
     let cur = ENGINE.get().map(|e| e.device_pair()).unwrap_or_default();
@@ -921,496 +960,478 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
     }
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_TRAY_ICON => {
-            let event = (lparam.0 & 0xffff) as u32;
-            if event == WM_LBUTTONUP {
-                if IsWindowVisible(hwnd).as_bool() {
-                    hide_flyout(hwnd);
-                } else {
-                    show_near_taskbar(hwnd);
-                }
-            } else if event == WM_RBUTTONUP {
-                show_tray_context_menu(hwnd);
+fn on_timer_refresh(hwnd: HWND) {
+    let dragging = lock_state()
+        .as_ref()
+        .map(|s| s.drag_target.is_some())
+        .unwrap_or(false);
+    if dragging {
+        return;
+    }
+    let Some(engine) = ENGINE.get() else {
+        return;
+    };
+    let pair = engine.device_pair();
+    let spk_vol = engine.get_master_volume(&pair.speaker_id);
+    let phn_vol = engine.get_master_volume(&pair.phone_id);
+    let sessions = engine.get_app_sessions();
+    let (changed, is_dual, sess_snap) = {
+        let mut guard = lock_state();
+        if let Some(state) = guard.as_mut() {
+            let diff = state.devices != pair
+                || (state.speaker_vol - spk_vol).abs() > 0.004
+                || (state.phone_vol - phn_vol).abs() > 0.004
+                || state.sessions != sessions;
+            if diff {
+                state.devices = pair;
+                state.speaker_vol = spk_vol;
+                state.phone_vol = phn_vol;
+                state.sessions = sessions;
             }
-            LRESULT(0)
+            (
+                diff,
+                state.speaker_active && state.phone_active,
+                state.sessions.clone(),
+            )
+        } else {
+            (false, false, Vec::new())
         }
-        WM_SHOW_FLYOUT => {
+    };
+    sync_mirrors_unlocked(&sess_snap, is_dual, engine);
+    if changed {
+        invalidate_window(hwnd);
+    }
+}
+
+fn on_lbutton_up_persist(hwnd: HWND) {
+    let finished = {
+        let mut guard = lock_state();
+        if let Some(state) = guard.as_mut() {
+            match state.drag_target.take() {
+                Some(DragTarget::AppSpeaker(key)) => state
+                    .sessions
+                    .iter()
+                    .find(|s| s.key == key)
+                    .cloned()
+                    .map(|s| (s, true, false)),
+                Some(DragTarget::AppPhone(key)) => state
+                    .sessions
+                    .iter()
+                    .find(|s| s.key == key)
+                    .cloned()
+                    .map(|s| (s, false, true)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    if let (Some((sess, upd_spk, upd_phn)), Some(eng)) = (finished, ENGINE.get()) {
+        eng.persist_app_state(&sess, upd_spk, upd_phn);
+    }
+    // SAFETY: Libera captura del ratón adquirida en WM_LBUTTONDOWN en el mismo HWND UI.
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+    let _ = hwnd;
+}
+
+// SAFETY: Se invoca únicamente desde WM_DESTROY para liberar fuentes, iconos, ícono de bandeja y cerrar loop.
+unsafe fn on_wm_destroy(hwnd: HWND) {
+    let _ = KillTimer(hwnd, 1);
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+
+    if let Some(fonts) = FONTS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        for obj in [
+            fonts.f_title,
+            fonts.f_head,
+            fonts.f_normal,
+            fonts.f_small,
+            fonts.f_col_header,
+            fonts.f_badge,
+            fonts.f_icon_large,
+            fonts.f_icon_med,
+            fonts.f_icon_small,
+        ] {
+            let _ = DeleteObject(obj);
+        }
+    }
+
+    if let Some(icons) = ICONS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        for hicon in [
+            icons.class_big,
+            icons.class_small,
+            icons.tray,
+            icons.win_big,
+        ] {
+            if !hicon.0.is_null() {
+                let _ = DestroyIcon(hicon);
+            }
+        }
+        if !icons.mmres_mod.0.is_null() {
+            let _ = FreeLibrary(icons.mmres_mod);
+        }
+    }
+    PostQuitMessage(0);
+}
+
+// SAFETY: `hwnd` es válido; maneja eventos de clic sobre el icono en la bandeja del sistema.
+unsafe fn on_tray_icon_msg(hwnd: HWND, lparam: LPARAM) {
+    let event = (lparam.0 & 0xffff) as u32;
+    if event == WM_LBUTTONUP {
+        if IsWindowVisible(hwnd).as_bool() {
+            hide_flyout(hwnd);
+        } else {
             show_near_taskbar(hwnd);
-            LRESULT(0)
         }
-        WM_TIMER => {
-            if wparam.0 == 1 {
-                let dragging = lock_state()
-                    .as_ref()
-                    .map(|s| s.drag_target.is_some())
-                    .unwrap_or(false);
-                if !dragging {
-                    if let Some(engine) = ENGINE.get() {
-                        let pair = engine.device_pair();
-                        let spk_vol = engine.get_master_volume(&pair.speaker_id);
-                        let phn_vol = engine.get_master_volume(&pair.phone_id);
-                        let sessions = engine.get_app_sessions();
-                        let (changed, is_dual, sess_snap) = {
-                            let mut guard = lock_state();
-                            if let Some(state) = guard.as_mut() {
-                                let diff = state.devices != pair
-                                    || (state.speaker_vol - spk_vol).abs() > 0.004
-                                    || (state.phone_vol - phn_vol).abs() > 0.004
-                                    || state.sessions != sessions;
-                                if diff {
-                                    state.devices = pair;
-                                    state.speaker_vol = spk_vol;
-                                    state.phone_vol = phn_vol;
-                                    state.sessions = sessions;
-                                }
-                                (
-                                    diff,
-                                    state.speaker_active && state.phone_active,
-                                    state.sessions.clone(),
-                                )
-                            } else {
-                                (false, false, Vec::new())
-                            }
-                        };
-                        sync_mirrors_unlocked(&sess_snap, is_dual, engine);
-                        if changed {
-                            let _ = InvalidateRect(hwnd, None, false);
-                        }
-                    }
-                }
-            }
-            LRESULT(0)
+    } else if event == WM_RBUTTONUP {
+        show_tray_context_menu(hwnd);
+    }
+}
+
+// SAFETY: `hwnd` es válido; procesa el clic derecho sobre las tarjetas de salida A/B.
+unsafe fn on_wm_rbuttonup(hwnd: HWND, lparam: LPARAM) {
+    let x = (lparam.0 & 0xffff) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+    if (46..=116).contains(&y) && (16..=262).contains(&x) {
+        show_card_device_menu(hwnd, true);
+    } else if (46..=116).contains(&y) && (278..=524).contains(&x) {
+        show_card_device_menu(hwnd, false);
+    }
+}
+
+fn on_wm_activate(hwnd: HWND, wparam: WPARAM) {
+    let active_type = (wparam.0 & 0xffff) as u32;
+    if active_type == WA_INACTIVE && !IN_POPUP_MENU.load(Ordering::Acquire) {
+        let last_tick = lock_state().as_ref().map(|s| s.last_show_tick).unwrap_or(0);
+        // SAFETY: `GetTickCount64` no tiene precondiciones sobre punteros o memoria.
+        let now = unsafe { GetTickCount64() };
+        if now.saturating_sub(last_tick) > 600 {
+            hide_flyout(hwnd);
         }
-        WM_RELOAD_STATE => {
-            reload_engine_and_ui(hwnd);
-            LRESULT(0)
-        }
-        WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            paint_ui(hwnd, hdc);
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
-        }
+    }
+}
+
+// SAFETY: `hwnd` es válido; despacha entrada de mouse y teclado dentro del hilo UI.
+unsafe fn dispatch_input_msg(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    match msg {
         WM_LBUTTONDOWN => {
             let _ = SetCapture(hwnd);
             let x = (lparam.0 & 0xffff) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
             handle_mouse_down(hwnd, x, y);
-            LRESULT(0)
+            Some(LRESULT(0))
         }
         WM_MOUSEMOVE => {
             if (wparam.0 & 0x0001) != 0 {
-                let x = (lparam.0 & 0xffff) as i16 as i32;
-                handle_mouse_drag(hwnd, x);
+                handle_mouse_drag(hwnd, (lparam.0 & 0xffff) as i16 as i32);
             }
-            LRESULT(0)
+            Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
-            // Persistir en Registro una sola vez al soltar el slider
-            let finished = {
-                let mut guard = lock_state();
-                if let Some(state) = guard.as_mut() {
-                    let target = state.drag_target.take();
-                    match target {
-                        Some(DragTarget::AppSpeaker(key)) => state
-                            .sessions
-                            .iter()
-                            .find(|s| s.key == key)
-                            .cloned()
-                            .map(|s| (s, true, false)),
-                        Some(DragTarget::AppPhone(key)) => state
-                            .sessions
-                            .iter()
-                            .find(|s| s.key == key)
-                            .cloned()
-                            .map(|s| (s, false, true)),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            };
-            if let (Some((sess, upd_spk, upd_phn)), Some(eng)) = (finished, ENGINE.get()) {
-                eng.persist_app_state(&sess, upd_spk, upd_phn);
-            }
-            let _ = ReleaseCapture();
-            LRESULT(0)
+            on_lbutton_up_persist(hwnd);
+            Some(LRESULT(0))
         }
         WM_RBUTTONUP => {
-            let x = (lparam.0 & 0xffff) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
-            if (46..=116).contains(&y) && (16..=262).contains(&x) {
-                show_card_device_menu(hwnd, true);
-            } else if (46..=116).contains(&y) && (278..=524).contains(&x) {
-                show_card_device_menu(hwnd, false);
-            }
-            LRESULT(0)
+            on_wm_rbuttonup(hwnd, lparam);
+            Some(LRESULT(0))
         }
-        WM_ACTIVATE => {
-            let active_type = (wparam.0 & 0xffff) as u32;
-            if active_type == WA_INACTIVE && !IN_POPUP_MENU.load(Ordering::Acquire) {
-                let last_tick = lock_state().as_ref().map(|s| s.last_show_tick).unwrap_or(0);
-                if GetTickCount64().saturating_sub(last_tick) > 600 {
-                    hide_flyout(hwnd);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            if wparam.0 == VK_ESCAPE.0 as usize {
-                hide_flyout(hwnd);
-            }
-            LRESULT(0)
-        }
-        WM_CLOSE => {
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
             hide_flyout(hwnd);
-            LRESULT(0)
+            Some(LRESULT(0))
         }
-        WM_DESTROY => {
-            let _ = KillTimer(hwnd, 1);
-            let nid = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: TRAY_ICON_ID,
-                ..Default::default()
-            };
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-
-            if let Some(fonts) = FONTS.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = DeleteObject(fonts.f_title);
-                let _ = DeleteObject(fonts.f_head);
-                let _ = DeleteObject(fonts.f_normal);
-                let _ = DeleteObject(fonts.f_small);
-                let _ = DeleteObject(fonts.f_col_header);
-                let _ = DeleteObject(fonts.f_badge);
-                let _ = DeleteObject(fonts.f_icon_large);
-                let _ = DeleteObject(fonts.f_icon_med);
-                let _ = DeleteObject(fonts.f_icon_small);
-            }
-
-            if let Some(icons) = ICONS.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                if !icons.class_big.0.is_null() {
-                    let _ = DestroyIcon(icons.class_big);
-                }
-                if !icons.class_small.0.is_null() {
-                    let _ = DestroyIcon(icons.class_small);
-                }
-                if !icons.tray.0.is_null() {
-                    let _ = DestroyIcon(icons.tray);
-                }
-                if !icons.win_big.0.is_null() {
-                    let _ = DestroyIcon(icons.win_big);
-                }
-                if !icons.mmres_mod.0.is_null() {
-                    let _ = FreeLibrary(icons.mmres_mod);
-                }
-            }
-
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => None,
     }
 }
 
-fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
-    // Botón Cerrar "✕" (X: 495..530, Y: 10..34)
-    if (495..=530).contains(&x) && (10..=34).contains(&y) {
-        hide_flyout(hwnd);
-        return;
-    }
-
-    // Botón Reloj (X: 460..494, Y: 10..34)
-    if (460..=494).contains(&x) && (10..=34).contains(&y) {
-        hide_flyout(hwnd);
-        unsafe {
-            ShellExecuteW(
-                HWND::default(),
-                w!("open"),
-                w!("ms-settings:dateandtime"),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
+// SAFETY: `hwnd` es válido; despacha mensajes de pintado, bandeja y ciclo de vida en el hilo UI.
+unsafe fn dispatch_lifecycle_msg(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    match msg {
+        WM_TRAY_ICON => {
+            on_tray_icon_msg(hwnd, lparam);
+            Some(LRESULT(0))
         }
-        return;
-    }
-
-    // Botón Maestro: Parlantes (X: 16..262, Y: 46..116)
-    if (46..=116).contains(&y) && (16..=262).contains(&x) {
-        let routing = {
-            let mut guard = lock_state();
-            let Some(state) = guard.as_mut() else { return };
-            let now = unsafe { GetTickCount64() };
-            if now.saturating_sub(state.last_click_tick) < 250 {
-                return;
+        WM_SHOW_FLYOUT => {
+            show_near_taskbar(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_RELOAD_STATE => {
+            reload_engine_and_ui(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_TIMER => {
+            if wparam.0 == 1 {
+                on_timer_refresh(hwnd);
             }
-            state.last_click_tick = now;
+            Some(LRESULT(0))
+        }
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint_ui(hwnd, hdc);
+            let _ = EndPaint(hwnd, &ps);
+            Some(LRESULT(0))
+        }
+        WM_ACTIVATE => {
+            on_wm_activate(hwnd, wparam);
+            Some(LRESULT(0))
+        }
+        WM_CLOSE => {
+            hide_flyout(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_DESTROY => {
+            on_wm_destroy(hwnd);
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+// SAFETY: Callback estándar Win32 ejecutado en el hilo dueño de `hwnd`.
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(res) = dispatch_input_msg(hwnd, msg, wparam, lparam) {
+        return res;
+    }
+    if let Some(res) = dispatch_lifecycle_msg(hwnd, msg, wparam, lparam) {
+        return res;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn toggle_output_card(hwnd: HWND, is_speaker: bool) {
+    let routing = {
+        let mut guard = lock_state();
+        let Some(state) = guard.as_mut() else { return };
+        if !is_speaker && !state.devices.has_dual_devices() {
+            return;
+        }
+        // SAFETY: `GetTickCount64` no tiene precondiciones de memoria ni punteros.
+        let now = unsafe { GetTickCount64() };
+        if now.saturating_sub(state.last_click_tick) < 250 {
+            return;
+        }
+        state.last_click_tick = now;
+        if is_speaker {
             if state.speaker_active && !state.phone_active {
                 return;
             }
             state.speaker_active = !state.speaker_active;
-            (
-                state.speaker_active,
-                state.phone_active,
-                state.sessions.clone(),
-            )
-        };
-        if let Some(eng) = ENGINE.get() {
-            apply_routing(eng, routing.0, routing.1, &routing.2);
-        }
-        unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
-        }
-        return;
-    }
-
-    // Botón Maestro: Audífonos (X: 278..524, Y: 46..116)
-    if (46..=116).contains(&y) && (278..=524).contains(&x) {
-        let routing = {
-            let mut guard = lock_state();
-            let Some(state) = guard.as_mut() else { return };
-            if !state.devices.has_dual_devices() {
-                return;
-            }
-            let now = unsafe { GetTickCount64() };
-            if now.saturating_sub(state.last_click_tick) < 250 {
-                return;
-            }
-            state.last_click_tick = now;
+        } else {
             if state.phone_active && !state.speaker_active {
                 return;
             }
             state.phone_active = !state.phone_active;
-            (
-                state.speaker_active,
-                state.phone_active,
-                state.sessions.clone(),
-            )
-        };
-        if let Some(eng) = ENGINE.get() {
-            apply_routing(eng, routing.0, routing.1, &routing.2);
         }
-        unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
-        }
-        return;
+        (
+            state.speaker_active,
+            state.phone_active,
+            state.sessions.clone(),
+        )
+    };
+    if let Some(eng) = ENGINE.get() {
+        apply_routing(eng, routing.0, routing.1, &routing.2);
     }
+    invalidate_window(hwnd);
+}
 
-    // Slider Maestro Parlantes (X: 100..225, Y: 154..178)
-    if (154..=178).contains(&y) && (100..=225).contains(&x) {
-        let pct = snap_slider((x - 105) as f32 / 115.0);
-        {
-            let mut guard = lock_state();
-            let Some(state) = guard.as_mut() else { return };
+fn handle_master_slider_down(hwnd: HWND, is_speaker: bool, pct: f32) {
+    {
+        let mut guard = lock_state();
+        let Some(state) = guard.as_mut() else { return };
+        if !is_speaker && !state.devices.has_dual_devices() {
+            return;
+        }
+        if is_speaker {
             state.drag_target = Some(DragTarget::MasterSpeaker);
             state.speaker_vol = pct;
-        }
-        if let Some(eng) = ENGINE.get() {
-            let spk_id = eng.device_pair().speaker_id;
-            eng.set_master_volume(&spk_id, pct);
-        }
-        unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
-        }
-        return;
-    }
-
-    // Slider Maestro Audífonos (X: 362..487, Y: 154..178)
-    if (154..=178).contains(&y) && (362..=487).contains(&x) {
-        let pct = snap_slider((x - 367) as f32 / 115.0);
-        {
-            let mut guard = lock_state();
-            let Some(state) = guard.as_mut() else { return };
-            if !state.devices.has_dual_devices() {
-                return;
-            }
+        } else {
             state.drag_target = Some(DragTarget::MasterPhone);
             state.phone_vol = pct;
         }
-        if let Some(eng) = ENGINE.get() {
-            let phn_id = eng.device_pair().phone_id;
-            eng.set_master_volume(&phn_id, pct);
-        }
-        unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
-        }
-        return;
     }
+    if let Some(eng) = ENGINE.get() {
+        let pair = eng.device_pair();
+        let target_id = if is_speaker {
+            &pair.speaker_id
+        } else {
+            &pair.phone_id
+        };
+        eng.set_master_volume(target_id, pct);
+    }
+    invalidate_window(hwnd);
+}
 
-    // Filas por App en O(1), acotadas estrictamente a MAX_VISIBLE_APPS (7)
-    if y < 248 {
-        return;
-    }
-    let rel_y = y - 248;
-    let row_idx = (rel_y / 38) as usize;
-    let within_row = rel_y % 38;
-    if row_idx >= MAX_VISIBLE_APPS || within_row > 34 {
-        return;
-    }
-
-    // Slider Parlantes de App (X: 195..295)
-    if (195..=295).contains(&x) {
-        let pct = snap_slider((x - 200) as f32 / 90.0);
-        let action = {
-            let mut guard = lock_state();
-            let Some(state) = guard.as_mut() else { return };
-            if row_idx >= state.sessions.len() {
-                return;
-            }
-            let mut need_routing = None;
-            if !state.speaker_active {
-                state.speaker_active = true;
-                need_routing = Some((state.speaker_active, state.phone_active));
-            }
-            let is_dual = state.speaker_active && state.phone_active;
-            let key = state.sessions[row_idx].key.clone();
-            let old_spk = state.sessions[row_idx].spk_volume;
+fn handle_app_slider_down(hwnd: HWND, row_idx: usize, is_speaker: bool, pct: f32) {
+    let action = {
+        let mut guard = lock_state();
+        let Some(state) = guard.as_mut() else { return };
+        if row_idx >= state.sessions.len() {
+            return;
+        }
+        let mut need_routing = None;
+        if is_speaker && !state.speaker_active {
+            state.speaker_active = true;
+            need_routing = Some((state.speaker_active, state.phone_active));
+        } else if !is_speaker && !state.phone_active {
+            state.phone_active = true;
+            need_routing = Some((state.speaker_active, state.phone_active));
+        }
+        let is_dual = state.speaker_active && state.phone_active;
+        let key = state.sessions[row_idx].key.clone();
+        let old_spk = state.sessions[row_idx].spk_volume;
+        if is_speaker {
             state.sessions[row_idx].spk_volume = pct;
-            let sess = state.sessions[row_idx].clone();
             state.drag_target = Some(DragTarget::AppSpeaker(key.clone()));
-            state.active_app_key = Some(key);
-            let all_sessions = state.sessions.clone();
-            (need_routing, sess, old_spk, is_dual, all_sessions)
-        };
-        if let Some(eng) = ENGINE.get() {
-            if let Some((spk, phn)) = action.0 {
-                apply_routing(eng, spk, phn, &action.4);
-            }
-            if pct > action.2 {
-                sync_mirrors_unlocked(&action.4, action.3, eng);
-                eng.set_app_volume_live(&action.1, true, pct, action.3);
-            } else {
-                eng.set_app_volume_live(&action.1, true, pct, action.3);
-                sync_mirrors_unlocked(&action.4, action.3, eng);
-            }
-        }
-        unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
-        }
-        return;
-    }
-
-    // Botón Mute Parlantes de App (X: 324..352)
-    if (324..=352).contains(&x) {
-        let action = {
-            let mut guard = lock_state();
-            let Some(state) = guard.as_mut() else { return };
-            if row_idx >= state.sessions.len() {
-                return;
-            }
-            let now = unsafe { GetTickCount64() };
-            if now.saturating_sub(state.last_click_tick) < 250 {
-                return;
-            }
-            state.last_click_tick = now;
-            let mut need_routing = None;
-            if !state.speaker_active {
-                state.speaker_active = true;
-                need_routing = Some((state.speaker_active, state.phone_active));
-            }
-            let is_dual = state.speaker_active && state.phone_active;
-            state.sessions[row_idx].spk_muted = !state.sessions[row_idx].spk_muted;
-            let muted = state.sessions[row_idx].spk_muted;
-            let sess = state.sessions[row_idx].clone();
-            state.active_app_key = Some(sess.key.clone());
-            let all_sessions = state.sessions.clone();
-            (need_routing, sess, muted, is_dual, all_sessions)
-        };
-        if let Some(eng) = ENGINE.get() {
-            if let Some((spk, phn)) = action.0 {
-                apply_routing(eng, spk, phn, &action.4);
-            }
-            if !action.2 {
-                sync_mirrors_unlocked(&action.4, action.3, eng);
-                eng.set_app_mute_fast(&action.1, true, action.2, action.3);
-            } else {
-                eng.set_app_mute_fast(&action.1, true, action.2, action.3);
-                sync_mirrors_unlocked(&action.4, action.3, eng);
-            }
-        }
-        unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
-        }
-        return;
-    }
-
-    // Slider Audífonos de App (X: 360..460)
-    if (360..=460).contains(&x) {
-        let pct = snap_slider((x - 365) as f32 / 90.0);
-        let action = {
-            let mut guard = lock_state();
-            let Some(state) = guard.as_mut() else { return };
-            if row_idx >= state.sessions.len() {
-                return;
-            }
-            let mut need_routing = None;
-            if !state.phone_active {
-                state.phone_active = true;
-                need_routing = Some((state.speaker_active, state.phone_active));
-            }
-            let is_dual = state.speaker_active && state.phone_active;
-            let key = state.sessions[row_idx].key.clone();
+        } else {
             state.sessions[row_idx].phn_volume = pct;
-            let sess = state.sessions[row_idx].clone();
             state.drag_target = Some(DragTarget::AppPhone(key.clone()));
-            state.active_app_key = Some(key);
-            let all_sessions = state.sessions.clone();
-            (need_routing, sess, is_dual, all_sessions)
-        };
-        if let Some(eng) = ENGINE.get() {
-            if let Some((spk, phn)) = action.0 {
-                apply_routing(eng, spk, phn, &action.3);
-            }
-            eng.set_app_volume_live(&action.1, false, pct, action.2);
-            sync_mirrors_unlocked(&action.3, action.2, eng);
         }
-        unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
+        let sess = state.sessions[row_idx].clone();
+        state.active_app_key = Some(key);
+        let all_sessions = state.sessions.clone();
+        (need_routing, sess, old_spk, is_dual, all_sessions)
+    };
+    if let Some(eng) = ENGINE.get() {
+        if let Some((spk, phn)) = action.0 {
+            apply_routing(eng, spk, phn, &action.4);
         }
-        return;
-    }
-
-    // Botón Mute Audífonos de App (X: 489..517)
-    if (489..=517).contains(&x) {
-        let action = {
-            let mut guard = lock_state();
-            let Some(state) = guard.as_mut() else { return };
-            if row_idx >= state.sessions.len() {
-                return;
-            }
-            let now = unsafe { GetTickCount64() };
-            if now.saturating_sub(state.last_click_tick) < 250 {
-                return;
-            }
-            state.last_click_tick = now;
-            let mut need_routing = None;
-            if !state.phone_active {
-                state.phone_active = true;
-                need_routing = Some((state.speaker_active, state.phone_active));
-            }
-            let is_dual = state.speaker_active && state.phone_active;
-            state.sessions[row_idx].phn_muted = !state.sessions[row_idx].phn_muted;
-            let muted = state.sessions[row_idx].phn_muted;
-            let sess = state.sessions[row_idx].clone();
-            state.active_app_key = Some(sess.key.clone());
-            let all_sessions = state.sessions.clone();
-            (need_routing, sess, muted, is_dual, all_sessions)
-        };
-        if let Some(eng) = ENGINE.get() {
-            if let Some((spk, phn)) = action.0 {
-                apply_routing(eng, spk, phn, &action.4);
-            }
-            eng.set_app_mute_fast(&action.1, false, action.2, action.3);
+        if is_speaker && pct > action.2 {
+            sync_mirrors_unlocked(&action.4, action.3, eng);
+            eng.set_app_volume_live(&action.1, true, pct, action.3);
+        } else {
+            eng.set_app_volume_live(&action.1, is_speaker, pct, action.3);
             sync_mirrors_unlocked(&action.4, action.3, eng);
         }
-        unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
+    }
+    invalidate_window(hwnd);
+}
+
+fn handle_app_mute_down(hwnd: HWND, row_idx: usize, is_speaker: bool) {
+    let action = {
+        let mut guard = lock_state();
+        let Some(state) = guard.as_mut() else { return };
+        if row_idx >= state.sessions.len() {
+            return;
         }
+        // SAFETY: `GetTickCount64` devuelve ticks monotónicos sin riesgo de memoria.
+        let now = unsafe { GetTickCount64() };
+        if now.saturating_sub(state.last_click_tick) < 250 {
+            return;
+        }
+        state.last_click_tick = now;
+        let mut need_routing = None;
+        if is_speaker && !state.speaker_active {
+            state.speaker_active = true;
+            need_routing = Some((state.speaker_active, state.phone_active));
+        } else if !is_speaker && !state.phone_active {
+            state.phone_active = true;
+            need_routing = Some((state.speaker_active, state.phone_active));
+        }
+        let is_dual = state.speaker_active && state.phone_active;
+        let muted = if is_speaker {
+            state.sessions[row_idx].spk_muted = !state.sessions[row_idx].spk_muted;
+            state.sessions[row_idx].spk_muted
+        } else {
+            state.sessions[row_idx].phn_muted = !state.sessions[row_idx].phn_muted;
+            state.sessions[row_idx].phn_muted
+        };
+        let sess = state.sessions[row_idx].clone();
+        state.active_app_key = Some(sess.key.clone());
+        let all_sessions = state.sessions.clone();
+        (need_routing, sess, muted, is_dual, all_sessions)
+    };
+    if let Some(eng) = ENGINE.get() {
+        if let Some((spk, phn)) = action.0 {
+            apply_routing(eng, spk, phn, &action.4);
+        }
+        if is_speaker && !action.2 {
+            sync_mirrors_unlocked(&action.4, action.3, eng);
+            eng.set_app_mute_fast(&action.1, true, action.2, action.3);
+        } else {
+            eng.set_app_mute_fast(&action.1, is_speaker, action.2, action.3);
+            sync_mirrors_unlocked(&action.4, action.3, eng);
+        }
+    }
+    invalidate_window(hwnd);
+}
+
+fn open_date_time_settings(hwnd: HWND) {
+    hide_flyout(hwnd);
+    // SAFETY: `w!("open")` y `w!("ms-settings:dateandtime")` son literales estáticos terminados en NUL.
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            w!("ms-settings:dateandtime"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn handle_app_row_down(hwnd: HWND, x: i32, y: i32) {
+    let rel_y = y - 248;
+    let row_idx = (rel_y / 38) as usize;
+    if row_idx >= MAX_VISIBLE_APPS || (rel_y % 38) > 34 {
+        return;
+    }
+    if (195..=295).contains(&x) {
+        handle_app_slider_down(hwnd, row_idx, true, snap_slider((x - 200) as f32 / 90.0));
+    } else if (324..=352).contains(&x) {
+        handle_app_mute_down(hwnd, row_idx, true);
+    } else if (360..=460).contains(&x) {
+        handle_app_slider_down(hwnd, row_idx, false, snap_slider((x - 365) as f32 / 90.0));
+    } else if (489..=517).contains(&x) {
+        handle_app_mute_down(hwnd, row_idx, false);
+    }
+}
+
+fn handle_mouse_down(hwnd: HWND, x: i32, y: i32) {
+    if (10..=34).contains(&y) {
+        if (495..=530).contains(&x) {
+            hide_flyout(hwnd);
+        } else if (460..=494).contains(&x) {
+            open_date_time_settings(hwnd);
+        }
+        return;
+    }
+    if (46..=116).contains(&y) {
+        if (16..=262).contains(&x) {
+            toggle_output_card(hwnd, true);
+        } else if (278..=524).contains(&x) {
+            toggle_output_card(hwnd, false);
+        }
+        return;
+    }
+    if (154..=178).contains(&y) {
+        if (100..=225).contains(&x) {
+            handle_master_slider_down(hwnd, true, snap_slider((x - 105) as f32 / 115.0));
+        } else if (362..=487).contains(&x) {
+            handle_master_slider_down(hwnd, false, snap_slider((x - 367) as f32 / 115.0));
+        }
+        return;
+    }
+    if y >= 248 {
+        handle_app_row_down(hwnd, x, y);
     }
 }
 
@@ -1418,96 +1439,88 @@ enum DragAction {
     None,
     MasterSpeaker(f32),
     MasterPhone(f32),
-    AppSpeaker {
-        sess: AppSession,
+    AppVolume {
+        sess: Box<AppSession>,
+        is_speaker: bool,
         pct: f32,
-        old_spk: f32,
-        is_dual: bool,
-        all_sessions: Vec<AppSession>,
-    },
-    AppPhone {
-        sess: AppSession,
-        pct: f32,
+        old_vol: f32,
         is_dual: bool,
         all_sessions: Vec<AppSession>,
     },
 }
 
-fn handle_mouse_drag(hwnd: HWND, x: i32) {
-    let action = {
-        let mut guard = lock_state();
-        let Some(state) = guard.as_mut() else { return };
-        let Some(target) = state.drag_target.clone() else {
-            return;
-        };
+fn compute_drag_app_action(
+    state: &mut AppState,
+    key: &str,
+    is_speaker: bool,
+    x: i32,
+) -> DragAction {
+    let offset = if is_speaker { 200 } else { 365 };
+    let pct = snap_slider((x - offset) as f32 / 90.0);
+    let is_dual = state.speaker_active && state.phone_active;
+    let Some(sess) = state.sessions.iter_mut().find(|s| s.key == key) else {
+        return DragAction::None;
+    };
+    let old_vol = if is_speaker {
+        sess.spk_volume
+    } else {
+        sess.phn_volume
+    };
+    if (pct - old_vol).abs() < 0.005 {
+        return DragAction::None;
+    }
+    if is_speaker {
+        sess.spk_volume = pct;
+    } else {
+        sess.phn_volume = pct;
+    }
+    let sess_clone = Box::new(sess.clone());
+    let all_sessions = state.sessions.clone();
+    DragAction::AppVolume {
+        sess: sess_clone,
+        is_speaker,
+        pct,
+        old_vol,
+        is_dual,
+        all_sessions,
+    }
+}
 
-        match target {
-            DragTarget::MasterSpeaker => {
-                let pct = snap_slider((x - 105) as f32 / 115.0);
-                if (pct - state.speaker_vol).abs() < 0.005 {
-                    DragAction::None
-                } else {
-                    state.speaker_vol = pct;
-                    DragAction::MasterSpeaker(pct)
-                }
-            }
-            DragTarget::MasterPhone => {
-                let pct = snap_slider((x - 367) as f32 / 115.0);
-                if (pct - state.phone_vol).abs() < 0.005 {
-                    DragAction::None
-                } else {
-                    state.phone_vol = pct;
-                    DragAction::MasterPhone(pct)
-                }
-            }
-            DragTarget::AppSpeaker(key) => {
-                let pct = snap_slider((x - 200) as f32 / 90.0);
-                let is_dual = state.speaker_active && state.phone_active;
-                if let Some(sess) = state.sessions.iter_mut().find(|s| s.key == key) {
-                    let old_spk = sess.spk_volume;
-                    if (pct - old_spk).abs() < 0.005 {
-                        DragAction::None
-                    } else {
-                        sess.spk_volume = pct;
-                        let sess_clone = sess.clone();
-                        let all_sessions = state.sessions.clone();
-                        DragAction::AppSpeaker {
-                            sess: sess_clone,
-                            pct,
-                            old_spk,
-                            is_dual,
-                            all_sessions,
-                        }
-                    }
-                } else {
-                    DragAction::None
-                }
-            }
-            DragTarget::AppPhone(key) => {
-                let pct = snap_slider((x - 365) as f32 / 90.0);
-                let is_dual = state.speaker_active && state.phone_active;
-                if let Some(sess) = state.sessions.iter_mut().find(|s| s.key == key) {
-                    let old_phn = sess.phn_volume;
-                    if (pct - old_phn).abs() < 0.005 {
-                        DragAction::None
-                    } else {
-                        sess.phn_volume = pct;
-                        let sess_clone = sess.clone();
-                        let all_sessions = state.sessions.clone();
-                        DragAction::AppPhone {
-                            sess: sess_clone,
-                            pct,
-                            is_dual,
-                            all_sessions,
-                        }
-                    }
-                } else {
-                    DragAction::None
-                }
-            }
-        }
+fn compute_drag_action(x: i32) -> DragAction {
+    let mut guard = lock_state();
+    let Some(state) = guard.as_mut() else {
+        return DragAction::None;
+    };
+    let Some(target) = state.drag_target.clone() else {
+        return DragAction::None;
     };
 
+    match target {
+        DragTarget::MasterSpeaker => {
+            let pct = snap_slider((x - 105) as f32 / 115.0);
+            if (pct - state.speaker_vol).abs() < 0.005 {
+                DragAction::None
+            } else {
+                state.speaker_vol = pct;
+                DragAction::MasterSpeaker(pct)
+            }
+        }
+        DragTarget::MasterPhone => {
+            let pct = snap_slider((x - 367) as f32 / 115.0);
+            if (pct - state.phone_vol).abs() < 0.005 {
+                DragAction::None
+            } else {
+                state.phone_vol = pct;
+                DragAction::MasterPhone(pct)
+            }
+        }
+        DragTarget::AppSpeaker(ref key) => compute_drag_app_action(state, key, true, x),
+        DragTarget::AppPhone(ref key) => compute_drag_app_action(state, key, false, x),
+    }
+}
+
+fn handle_mouse_drag(hwnd: HWND, x: i32) {
+    let action = compute_drag_action(x);
     if matches!(action, DragAction::None) {
         return;
     }
@@ -1517,41 +1530,251 @@ fn handle_mouse_drag(hwnd: HWND, x: i32) {
         match action {
             DragAction::MasterSpeaker(pct) => eng.set_master_volume(&pair.speaker_id, pct),
             DragAction::MasterPhone(pct) => eng.set_master_volume(&pair.phone_id, pct),
-            DragAction::AppSpeaker {
+            DragAction::AppVolume {
                 sess,
+                is_speaker,
                 pct,
-                old_spk,
+                old_vol,
                 is_dual,
                 all_sessions,
             } => {
-                if pct > old_spk {
+                if is_speaker && pct > old_vol {
                     sync_mirrors_unlocked(&all_sessions, is_dual, eng);
                     eng.set_app_volume_live(&sess, true, pct, is_dual);
                 } else {
-                    eng.set_app_volume_live(&sess, true, pct, is_dual);
+                    eng.set_app_volume_live(&sess, is_speaker, pct, is_dual);
                     sync_mirrors_unlocked(&all_sessions, is_dual, eng);
                 }
-            }
-            DragAction::AppPhone {
-                sess,
-                pct,
-                is_dual,
-                all_sessions,
-            } => {
-                eng.set_app_volume_live(&sess, false, pct, is_dual);
-                sync_mirrors_unlocked(&all_sessions, is_dual, eng);
             }
             DragAction::None => {}
         }
     }
 
-    unsafe {
-        let _ = InvalidateRect(hwnd, None, false);
+    invalidate_window(hwnd);
+}
+
+// SAFETY: `mem_dc` y `fonts` deben ser handles GDI válidos creados en el hilo de pintado.
+unsafe fn paint_header_and_controls(mem_dc: HDC, state: &AppState, fonts: &UiFonts) {
+    let _ = SelectObject(mem_dc, fonts.f_title);
+    let _ = SetTextColor(mem_dc, rgb(0xFF, 0xFF, 0xFF));
+    draw_text(
+        mem_dc,
+        "Salidas y Mezclador de Audio",
+        16,
+        14,
+        400,
+        24,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    let _ = SelectObject(mem_dc, fonts.f_icon_med);
+    let _ = SetTextColor(mem_dc, rgb(0x00, 0xD2, 0xFF));
+    draw_text(
+        mem_dc,
+        "\u{E823}",
+        460,
+        10,
+        34,
+        24,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    let _ = SetTextColor(mem_dc, rgb(0x9E, 0x9E, 0x9E));
+    draw_text(
+        mem_dc,
+        "\u{E711}",
+        496,
+        10,
+        34,
+        24,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    draw_card_button(
+        mem_dc,
+        16,
+        46,
+        246,
+        70,
+        state.speaker_active,
+        "\u{E767}",
+        &state.devices.speaker_name,
+        &state.devices.speaker_adapter,
+        fonts.f_icon_large,
+        fonts.f_head,
+        fonts.f_small,
+    );
+    draw_card_button(
+        mem_dc,
+        278,
+        46,
+        246,
+        70,
+        state.phone_active,
+        "\u{E7F6}",
+        &state.devices.phone_name,
+        &state.devices.phone_adapter,
+        fonts.f_icon_large,
+        fonts.f_head,
+        fonts.f_small,
+    );
+
+    let badge_label;
+    let (b_bg, b_fg, b_text) = if state.speaker_active && state.phone_active {
+        (
+            rgb(0x0E, 0x47, 0x26),
+            rgb(0x57, 0xD9, 0x82),
+            "● Modo Simultáneo Activo (Salida A + Salida B)",
+        )
+    } else if state.speaker_active {
+        badge_label = format!("Salida activa: {}", state.devices.speaker_name);
+        (
+            rgb(0x28, 0x28, 0x28),
+            rgb(0xD0, 0xD0, 0xD0),
+            badge_label.as_str(),
+        )
+    } else {
+        badge_label = format!("Salida activa: {}", state.devices.phone_name);
+        (
+            rgb(0x28, 0x28, 0x28),
+            rgb(0xD0, 0xD0, 0xD0),
+            badge_label.as_str(),
+        )
+    };
+    draw_rounded_badge(mem_dc, 110, 124, 320, 24, b_bg, b_fg, b_text, fonts.f_badge);
+
+    draw_master_slider(
+        mem_dc,
+        16,
+        156,
+        "\u{E767}",
+        "Salida A",
+        state.speaker_vol,
+        fonts.f_icon_med,
+        fonts.f_normal,
+        fonts.f_small,
+    );
+    draw_master_slider(
+        mem_dc,
+        278,
+        156,
+        "\u{E7F6}",
+        "Salida B",
+        state.phone_vol,
+        fonts.f_icon_med,
+        fonts.f_normal,
+        fonts.f_small,
+    );
+}
+
+// SAFETY: `mem_dc` y `fonts` deben ser handles GDI válidos creados en el hilo de pintado.
+unsafe fn paint_app_list_section(mem_dc: HDC, state: &AppState, fonts: &UiFonts) {
+    let sep_brush = CreateSolidBrush(rgb(0x33, 0x33, 0x33));
+    let sep_rc = RECT {
+        left: 16,
+        top: 192,
+        right: 524,
+        bottom: 193,
+    };
+    FillRect(mem_dc, &sep_rc, sep_brush);
+    let _ = DeleteObject(sep_brush);
+
+    let _ = SelectObject(mem_dc, fonts.f_col_header);
+    let _ = SetTextColor(mem_dc, rgb(0x8A, 0x8A, 0x8A));
+    draw_text(
+        mem_dc,
+        "CONTROL DE APLICACIONES POR PERIFÉRICO",
+        16,
+        200,
+        350,
+        16,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    let _ = SetTextColor(mem_dc, rgb(0x9E, 0x9E, 0x9E));
+    draw_text(
+        mem_dc,
+        "APLICACIÓN",
+        20,
+        224,
+        150,
+        16,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+    draw_text(
+        mem_dc,
+        "SALIDA A",
+        195,
+        224,
+        155,
+        16,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    draw_text(
+        mem_dc,
+        "SALIDA B",
+        360,
+        224,
+        155,
+        16,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    let vline_brush = CreateSolidBrush(rgb(0x35, 0x35, 0x35));
+    for left in [185, 355] {
+        let rc = RECT {
+            left,
+            top: 222,
+            right: left + 1,
+            bottom: 516,
+        };
+        FillRect(mem_dc, &rc, vline_brush);
     }
+    let _ = DeleteObject(vline_brush);
+
+    if state.sessions.is_empty() {
+        let _ = SelectObject(mem_dc, fonts.f_normal);
+        let _ = SetTextColor(mem_dc, rgb(0x6A, 0x6A, 0x6A));
+        draw_text(
+            mem_dc,
+            "No hay aplicaciones reproduciendo audio actualmente.",
+            16,
+            320,
+            508,
+            24,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    } else {
+        for (i, session) in state.sessions.iter().enumerate().take(MAX_VISIBLE_APPS) {
+            draw_split_app_row(
+                mem_dc,
+                248 + (i as i32) * 38,
+                &session.name,
+                session.spk_volume,
+                session.spk_muted,
+                session.phn_volume,
+                session.phn_muted,
+                fonts.f_icon_small,
+                fonts.f_normal,
+                fonts.f_small,
+            );
+        }
+    }
+
+    let _ = SelectObject(mem_dc, fonts.f_small);
+    let _ = SetTextColor(mem_dc, rgb(0x60, 0x60, 0x60));
+    draw_text(
+        mem_dc,
+        "Clic der. en Salida A/B o bandeja para cambiar dispositivos.",
+        16,
+        532,
+        508,
+        16,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
 }
 
 fn paint_ui(hwnd: HWND, hdc: HDC) {
-    // Adquirir locks ANTES de crear recursos GDI para evitar fugas si hay contención
     let state_guard = match STATE.try_lock() {
         Ok(g) => g,
         Err(_) => return,
@@ -1564,6 +1787,7 @@ fn paint_ui(hwnd: HWND, hdc: HDC) {
         return;
     };
 
+    // SAFETY: Crea DC y bitmap compatibles temporales en doble buffer para `hwnd`/`hdc` y los libera antes de retornar.
     unsafe {
         let mut client_rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut client_rc);
@@ -1581,241 +1805,14 @@ fn paint_ui(hwnd: HWND, hdc: HDC) {
         let bg_brush = CreateSolidBrush(rgb(0x1E, 0x1E, 0x1E));
         FillRect(mem_dc, &client_rc, bg_brush);
         let _ = DeleteObject(bg_brush);
-
         let _ = SetBkMode(mem_dc, TRANSPARENT);
 
         if let Some(state) = state_guard.as_ref() {
-            // Header
-            let _ = SelectObject(mem_dc, fonts.f_title);
-            let _ = SetTextColor(mem_dc, rgb(0xFF, 0xFF, 0xFF));
-            draw_text(
-                mem_dc,
-                "Salidas y Mezclador de Audio",
-                16,
-                14,
-                400,
-                24,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            // Clock button
-            let _ = SelectObject(mem_dc, fonts.f_icon_med);
-            let _ = SetTextColor(mem_dc, rgb(0x00, 0xD2, 0xFF));
-            draw_text(
-                mem_dc,
-                "\u{E823}",
-                460,
-                10,
-                34,
-                24,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            // Close button
-            let _ = SelectObject(mem_dc, fonts.f_icon_med);
-            let _ = SetTextColor(mem_dc, rgb(0x9E, 0x9E, 0x9E));
-            draw_text(
-                mem_dc,
-                "\u{E711}",
-                496,
-                10,
-                34,
-                24,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            draw_card_button(
-                mem_dc,
-                16,
-                46,
-                246,
-                70,
-                state.speaker_active,
-                "\u{E767}",
-                &state.devices.speaker_name,
-                &state.devices.speaker_adapter,
-                fonts.f_icon_large,
-                fonts.f_head,
-                fonts.f_small,
-            );
-
-            draw_card_button(
-                mem_dc,
-                278,
-                46,
-                246,
-                70,
-                state.phone_active,
-                "\u{E7F6}",
-                &state.devices.phone_name,
-                &state.devices.phone_adapter,
-                fonts.f_icon_large,
-                fonts.f_head,
-                fonts.f_small,
-            );
-
-            let badge_label;
-            let (b_bg, b_fg, b_text) = if state.speaker_active && state.phone_active {
-                (
-                    rgb(0x0E, 0x47, 0x26),
-                    rgb(0x57, 0xD9, 0x82),
-                    "● Modo Simultáneo Activo (Salida A + Salida B)",
-                )
-            } else if state.speaker_active {
-                badge_label = format!("Salida activa: {}", state.devices.speaker_name);
-                (
-                    rgb(0x28, 0x28, 0x28),
-                    rgb(0xD0, 0xD0, 0xD0),
-                    badge_label.as_str(),
-                )
-            } else {
-                badge_label = format!("Salida activa: {}", state.devices.phone_name);
-                (
-                    rgb(0x28, 0x28, 0x28),
-                    rgb(0xD0, 0xD0, 0xD0),
-                    badge_label.as_str(),
-                )
-            };
-
-            draw_rounded_badge(mem_dc, 110, 124, 320, 24, b_bg, b_fg, b_text, fonts.f_badge);
-
-            draw_master_slider(
-                mem_dc,
-                16,
-                156,
-                "\u{E767}",
-                "Salida A",
-                state.speaker_vol,
-                fonts.f_icon_med,
-                fonts.f_normal,
-                fonts.f_small,
-            );
-            draw_master_slider(
-                mem_dc,
-                278,
-                156,
-                "\u{E7F6}",
-                "Salida B",
-                state.phone_vol,
-                fonts.f_icon_med,
-                fonts.f_normal,
-                fonts.f_small,
-            );
-
-            // Separador horizontal
-            let sep_brush = CreateSolidBrush(rgb(0x33, 0x33, 0x33));
-            let sep_rc = RECT {
-                left: 16,
-                top: 192,
-                right: 524,
-                bottom: 193,
-            };
-            FillRect(mem_dc, &sep_rc, sep_brush);
-            let _ = DeleteObject(sep_brush);
-
-            let _ = SelectObject(mem_dc, fonts.f_col_header);
-            let _ = SetTextColor(mem_dc, rgb(0x8A, 0x8A, 0x8A));
-            draw_text(
-                mem_dc,
-                "CONTROL DE APLICACIONES POR PERIFÉRICO",
-                16,
-                200,
-                350,
-                16,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            let _ = SetTextColor(mem_dc, rgb(0x9E, 0x9E, 0x9E));
-            draw_text(
-                mem_dc,
-                "APLICACIÓN",
-                20,
-                224,
-                150,
-                16,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            draw_text(
-                mem_dc,
-                "SALIDA A",
-                195,
-                224,
-                155,
-                16,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            draw_text(
-                mem_dc,
-                "SALIDA B",
-                360,
-                224,
-                155,
-                16,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            let vline_brush = CreateSolidBrush(rgb(0x35, 0x35, 0x35));
-            let vline_rc = RECT {
-                left: 185,
-                top: 222,
-                right: 186,
-                bottom: 516,
-            };
-            FillRect(mem_dc, &vline_rc, vline_brush);
-            let sub_rc = RECT {
-                left: 355,
-                top: 222,
-                right: 356,
-                bottom: 516,
-            };
-            FillRect(mem_dc, &sub_rc, vline_brush);
-            let _ = DeleteObject(vline_brush);
-
-            if state.sessions.is_empty() {
-                let _ = SelectObject(mem_dc, fonts.f_normal);
-                let _ = SetTextColor(mem_dc, rgb(0x6A, 0x6A, 0x6A));
-                draw_text(
-                    mem_dc,
-                    "No hay aplicaciones reproduciendo audio actualmente.",
-                    16,
-                    320,
-                    508,
-                    24,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            } else {
-                for (i, session) in state.sessions.iter().enumerate().take(MAX_VISIBLE_APPS) {
-                    let top = 248 + (i as i32) * 38;
-                    draw_split_app_row(
-                        mem_dc,
-                        top,
-                        &session.name,
-                        session.spk_volume,
-                        session.spk_muted,
-                        session.phn_volume,
-                        session.phn_muted,
-                        fonts.f_icon_small,
-                        fonts.f_normal,
-                        fonts.f_small,
-                    );
-                }
-            }
-
-            let _ = SelectObject(mem_dc, fonts.f_small);
-            let _ = SetTextColor(mem_dc, rgb(0x60, 0x60, 0x60));
-            draw_text(
-                mem_dc,
-                "Clic der. en Salida A/B o bandeja para cambiar dispositivos.",
-                16,
-                532,
-                508,
-                16,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
+            paint_header_and_controls(mem_dc, state, fonts);
+            paint_app_list_section(mem_dc, state, fonts);
         }
 
         let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-
         let _ = SelectObject(mem_dc, old_font);
         let _ = SelectObject(mem_dc, old_bm);
         let _ = DeleteObject(mem_bm);
@@ -1823,6 +1820,7 @@ fn paint_ui(hwnd: HWND, hdc: HDC) {
     }
 }
 
+// SAFETY: `hdc` y los `HFONT` recibidos deben ser handles GDI válidos durante el ciclo de pintado.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_card_button(
     hdc: HDC,
@@ -1903,6 +1901,7 @@ unsafe fn draw_card_button(
     );
 }
 
+// SAFETY: `hdc` y `f_badge` deben ser handles GDI válidos dentro de `WM_PAINT`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_rounded_badge(
     hdc: HDC,
@@ -1940,6 +1939,7 @@ unsafe fn draw_rounded_badge(
     );
 }
 
+// SAFETY: `hdc` y los `HFONT` recibidos deben ser handles GDI válidos dentro de `WM_PAINT`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_master_slider(
     hdc: HDC,
@@ -2038,6 +2038,7 @@ unsafe fn draw_master_slider(
     );
 }
 
+// SAFETY: `hdc` y los `HFONT` recibidos deben ser handles GDI válidos dentro de `WM_PAINT`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_split_app_row(
     hdc: HDC,
@@ -2079,6 +2080,7 @@ unsafe fn draw_split_app_row(
     draw_sub_slider(hdc, 365, y, phn_vol, phn_muted, f_icon, f_small);
 }
 
+// SAFETY: `hdc` y los `HFONT` recibidos deben ser handles GDI válidos dentro de `WM_PAINT`.
 unsafe fn draw_sub_slider(
     hdc: HDC,
     x: i32,
@@ -2177,6 +2179,7 @@ unsafe fn draw_sub_slider(
     );
 }
 
+// SAFETY: Retorna un HFONT GDI que el llamador debe destruir en `WM_DESTROY`.
 unsafe fn create_font(height: i32, bold: bool, is_icon: bool) -> HFONT {
     let weight = if bold { FW_BOLD } else { FW_NORMAL };
     let font_face = if is_icon {
@@ -2202,6 +2205,7 @@ unsafe fn create_font(height: i32, bold: bool, is_icon: bool) -> HFONT {
     )
 }
 
+// SAFETY: `hdc` debe ser un HDC válido y `text` codificable a UTF-16 para DrawTextW.
 unsafe fn draw_text(
     hdc: HDC,
     text: &str,

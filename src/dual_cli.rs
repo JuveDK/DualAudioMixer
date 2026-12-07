@@ -30,49 +30,29 @@ fn main() -> Result<()> {
     res
 }
 
-fn run_cli() -> Result<()> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        print_usage();
-        return Ok(());
+fn parse_volume_percent(raw: &str) -> Option<f32> {
+    match raw.parse::<f32>() {
+        Ok(v) if v.is_finite() => Some((v / 100.0).clamp(0.0, 1.0)),
+        _ => {
+            println!(
+                "Error: volumen inválido '{}'. Usa un número entre 0 y 100.",
+                raw
+            );
+            None
+        }
     }
+}
 
+fn dispatch_volume_command(args: &[String]) -> Result<()> {
     match args[1].to_lowercase().as_str() {
-        "status" => cmd_status()?,
-        "list-devices" | "devices" => cmd_list_devices(),
-        "set-devices" => {
-            if args.len() < 4 {
-                println!(
-                    "Error: uso: dual_cli set-devices <spk_id|index|name> <phn_id|index|name>"
-                );
-                return Ok(());
-            }
-            cmd_set_devices(&args[2], &args[3]);
-        }
-        "auto-devices" => cmd_auto_devices(),
-        "set-mode" => {
-            if args.len() < 3 {
-                println!("Error: falta modo (dual, spk, phn)");
-                return Ok(());
-            }
-            cmd_set_mode(&args[2])?;
-        }
         "set-app" => {
             if args.len() < 5 {
                 println!("Error: uso: dual_cli set-app <app_name> <spk|phn> <0-100>");
                 return Ok(());
             }
-            let vol: f32 = match args[4].parse::<f32>() {
-                Ok(v) => (v / 100.0).clamp(0.0, 1.0),
-                Err(_) => {
-                    println!(
-                        "Error: volumen inválido '{}'. Usa un número entre 0 y 100.",
-                        args[4]
-                    );
-                    return Ok(());
-                }
-            };
-            cmd_set_app(&args[2], &args[3], vol)?;
+            if let Some(vol) = parse_volume_percent(&args[4]) {
+                cmd_set_app(&args[2], &args[3], vol)?;
+            }
         }
         "mute-app" => {
             if args.len() < 5 {
@@ -87,19 +67,33 @@ fn run_cli() -> Result<()> {
                 println!("Error: uso: dual_cli set-master <spk|phn> <0-100>");
                 return Ok(());
             }
-            let vol: f32 = match args[3].parse::<f32>() {
-                Ok(v) => (v / 100.0).clamp(0.0, 1.0),
-                Err(_) => {
-                    println!(
-                        "Error: volumen inválido '{}'. Usa un número entre 0 y 100.",
-                        args[3]
-                    );
-                    return Ok(());
-                }
-            };
-            cmd_set_master(&args[2], vol)?;
+            if let Some(vol) = parse_volume_percent(&args[3]) {
+                cmd_set_master(&args[2], vol)?;
+            }
         }
         _ => print_usage(),
+    }
+    Ok(())
+}
+
+fn run_cli() -> Result<()> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        return Ok(());
+    }
+
+    match args[1].to_lowercase().as_str() {
+        "status" => cmd_status()?,
+        "list-devices" | "devices" => cmd_list_devices(),
+        "set-devices" if args.len() < 4 => {
+            println!("Error: uso: dual_cli set-devices <spk_id|index|name> <phn_id|index|name>");
+        }
+        "set-devices" => cmd_set_devices(&args[2], &args[3]),
+        "auto-devices" => cmd_auto_devices(),
+        "set-mode" if args.len() < 3 => println!("Error: falta modo (dual, spk, phn)"),
+        "set-mode" => cmd_set_mode(&args[2])?,
+        _ => dispatch_volume_command(&args)?,
     }
 
     Ok(())
