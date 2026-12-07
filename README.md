@@ -87,15 +87,6 @@ Los binarios generados quedan en `target\release\`:
 
 ---
 
-## Documentación Técnica y Comunidad
-
-- [Arquitectura WASAPI y DSP](docs/ARCHITECTURE.md)
-- [Guía para Contribuir](CONTRIBUTING.md)
-- [Código de Conducta](CODE_OF_CONDUCT.md)
-- [Reportar un bug o sugerir una mejora](https://github.com/JuveDK/DualAudioMixer/issues)
-
----
-
 ## Licencia
 
-Distribuido bajo licencia [MIT](LICENSE).
+Distribuido bajo licencia [MIT](LICENSE). Las sugerencias y reportes de fallos son bienvenidos en [Issues](https://github.com/JuveDK/DualAudioMixer/issues).
