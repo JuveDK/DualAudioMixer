@@ -1,0 +1,64 @@
+[package]
+name = "dual_mixer_rust"
+version = "0.2.0"
+edition = "2021"
+description = "Windows per-application dual audio output splitter and volume mixer using WASAPI Process Loopback"
+license = "MIT"
+repository = "https://github.com/JuveDK/DualAudioMixer"
+homepage = "https://github.com/JuveDK/DualAudioMixer"
+readme = "README.md"
+keywords = ["windows", "audio", "wasapi", "mixer", "rust"]
+categories = ["multimedia::audio", "os::windows-apis"]
+autobins = false
+
+[dependencies]
+windows-core = "0.58.0"
+windows = { version = "0.58.0", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+] }
+
+[[bin]]
+name = "DualAudioMixer"
+path = "src/main.rs"
+
+[[bin]]
+name = "VolumeDispatcher"
+path = "src/dispatcher.rs"
+
+[[bin]]
+name = "dual_cli"
+path = "src/dual_cli.rs"
+
+[[bin]]
+name = "list_all_endpoints"
+path = "src/list_all_endpoints.rs"
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

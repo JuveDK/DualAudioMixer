@@ -1,0 +1,24 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Prebuilt binaries and release archives (distributed via GitHub Releases)
+*.exe
+*.dll
+*.zip
+*.sha256
+/dist/
+
+# Python / local caches
+__pycache__/
+*.py[cod]
+
+# Local agent / assistant metadata
+.agents/
+.asmlint_*
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+*.reg
