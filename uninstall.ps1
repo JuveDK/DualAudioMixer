@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$InstallDir = $(if ($env:DAM_INSTALL_DIR) { $env:DAM_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "DualAudioMixer" }),
     [switch]$PurgeSettings = ($env:DAM_PURGE_SETTINGS -eq "1")

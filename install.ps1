@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$InstallDir = $(if ($env:DAM_INSTALL_DIR) { $env:DAM_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "DualAudioMixer" }),
     [string]$Repo = $(if ($env:DAM_REPO) { $env:DAM_REPO } else { "JuveDK/DualAudioMixer" }),
@@ -103,11 +103,17 @@ if (-not $installedFrom -and -not $FromSource) {
             try {
                 $zipFile = Join-Path $tmpRoot $zipAsset.name
                 Write-Host "[*] Descargando $($zipAsset.name)..." -ForegroundColor Yellow
-                Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipFile -Headers $headers -TimeoutSec 60
+                Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipFile -Headers $headers -UseBasicParsing -TimeoutSec 60
 
                 $shaAsset = $rel.assets | Where-Object { $_.name -eq "$($zipAsset.name).sha256" } | Select-Object -First 1
                 if ($shaAsset) {
-                    $shaText = (Invoke-WebRequest -Uri $shaAsset.browser_download_url -Headers $headers -TimeoutSec 20).Content.Trim()
+                    $shaResp = Invoke-WebRequest -Uri $shaAsset.browser_download_url -Headers $headers -UseBasicParsing -TimeoutSec 20
+                    $shaRaw = if ($shaResp.Content -is [byte[]]) {
+                        [System.Text.Encoding]::UTF8.GetString($shaResp.Content)
+                    } else {
+                        [string]$shaResp.Content
+                    }
+                    $shaText = $shaRaw.Trim()
                     $expectedHash = ($shaText -split "\s+")[0].ToLowerInvariant()
                     $actualHash = (Get-FileHash -Path $zipFile -Algorithm SHA256).Hash.ToLowerInvariant()
                     if ($expectedHash -and ($expectedHash -ne $actualHash)) {
@@ -150,12 +156,13 @@ if (-not $installedFrom) {
         Write-Host "[*] Clonando y compilando desde fuente ($Repo)..." -ForegroundColor Yellow
         git clone --depth 1 "https://github.com/$Repo.git" $tmpBuild
         if ($LASTEXITCODE -ne 0) { throw "Falló git clone." }
+        $cargoTargetDir = Join-Path $tmpBuild "target"
         Push-Location $tmpBuild
         try {
-            cargo build --release --locked
+            cargo build --release --locked --target-dir $cargoTargetDir
             if ($LASTEXITCODE -ne 0) { throw "Falló cargo build --release." }
             foreach ($bin in @("DualAudioMixer.exe", "dual_cli.exe", "VolumeDispatcher.exe", "list_all_endpoints.exe")) {
-                $built = Join-Path $tmpBuild "target\release\$bin"
+                $built = Join-Path $cargoTargetDir "release\$bin"
                 if (Test-Path $built) {
                     Copy-Item $built (Join-Path $InstallDir $bin) -Force
                 }
