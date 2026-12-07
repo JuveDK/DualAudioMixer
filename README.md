@@ -4,6 +4,8 @@
 
 Permite enviar audio simultáneamente a **dos salidas independientes** (por ejemplo **Parlantes + Audífonos**, **USB DAC + Bluetooth**, etc.), controlar el volumen y muteo de cada aplicación por separado en ambas salidas e incluso bajar o mutear una salida al **0%** sin silenciar la otra.
 
+![Vista del panel DualAudioMixer](docs/preview.png)
+
 ---
 
 ## Características Principales
